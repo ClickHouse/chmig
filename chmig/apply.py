@@ -118,7 +118,10 @@ class Applier:
         try:
             pending = self._pending()
         except BaseException:
-            s.execute("ROLLBACK")
+            try:
+                s.execute("ROLLBACK")
+            except psycopg.Error:
+                pass  # keep the original exception, not a secondary one
             raise
         if not pending:
             s.execute("COMMIT")
