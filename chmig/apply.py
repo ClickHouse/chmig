@@ -1,0 +1,180 @@
+"""Apply queued changes from the source delta tables to the target.
+
+Each round:
+  1. Opens a REPEATABLE READ transaction on the source (one snapshot for the
+     whole round, so truncates and row changes are seen consistently).
+  2. Consumes queued TRUNCATE markers, then for each table DELETEs up to
+     ``batch`` queued keys from its delta table (RETURNING them).
+  3. On the target, in one transaction with FK checks disabled
+     (session_replication_role = replica): deletes those keys, then COPYs the
+     current version of those rows from the source. A key whose row no longer
+     exists on the source therefore ends up deleted on the target.
+  4. Commits the target, then the source. A crash between the two re-applies
+     the same keys next round, which is harmless (state-based, idempotent).
+
+Uncommitted source changes are invisible to the DELETE, so they stay queued
+until their transaction commits; there is no high-water-mark gap problem.
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+import psycopg
+from psycopg import sql
+
+from .catalog import Table
+from .db import SCHEMA, qcols, stream_copy
+
+log = logging.getLogger("chmig")
+
+
+def _key_eq(t: Table, a: str, b: str) -> sql.Composable:
+    return sql.SQL(" AND ").join(
+        sql.SQL("{} = {}").format(sql.Identifier(a, c), sql.Identifier(b, c)) for c in t.key_cols)
+
+
+def _key_defs(t: Table) -> sql.Composable:
+    return sql.SQL(", ").join(sql.SQL("{} {}").format(sql.Identifier(c), sql.SQL(ty)) for c, ty in t.key)
+
+
+class Applier:
+    def __init__(self, src_url: str, dst_url: str, tables: list[Table], *, batch: int = 20000,
+                 replica_role: bool = True):
+        self._src_url, self._dst_url = src_url, dst_url
+        self.src = self.dst = None
+        self._reconnect()
+        self.tables = tables
+        self.by_oid = {t.oid: t for t in tables}
+        self.batch = batch
+        self.replica_role = replica_role
+        self.applied_total = 0
+        self.saturated = False
+
+    def close(self):
+        self.src.close()
+        self.dst.close()
+
+    def _truncate_target(self, t: Table) -> None:
+        self.dst.execute("SAVEPOINT trunc")
+        try:
+            self.dst.execute(sql.SQL("TRUNCATE {}").format(t.ident))
+            self.dst.execute("RELEASE SAVEPOINT trunc")
+        except psycopg.errors.FeatureNotSupported:
+            # Referenced by a foreign key: fall back to DELETE.
+            self.dst.execute("ROLLBACK TO SAVEPOINT trunc")
+            self.dst.execute(sql.SQL("DELETE FROM {}").format(t.ident))
+
+    def _apply_table(self, t: Table) -> int:
+        s, d = self.src, self.dst
+        s.execute(sql.SQL(
+            "CREATE TEMP TABLE chmig_batch ON COMMIT DROP AS "
+            "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
+            "RETURNING {k}) SELECT DISTINCT {k} FROM q"
+        ).format(delta=t.delta_ident, n=sql.Literal(self.batch), k=qcols(t.key_cols)))
+        n = s.execute("SELECT count(*) FROM chmig_batch").fetchone()[0]
+        if n >= self.batch:
+            self.saturated = True
+        if n == 0:
+            s.execute("DROP TABLE chmig_batch")
+            return 0
+        d.execute(sql.SQL("CREATE TEMP TABLE chmig_batch ({}) ON COMMIT DROP").format(_key_defs(t)))
+        stream_copy(s.cursor(), sql.SQL("COPY chmig_batch TO STDOUT"),
+                    d.cursor(), sql.SQL("COPY chmig_batch FROM STDIN"))
+        d.execute(sql.SQL("DELETE FROM {} t USING chmig_batch b WHERE {}").format(t.ident, _key_eq(t, "t", "b")))
+        stream_copy(
+            s.cursor(),
+            sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN chmig_batch b ON {eq}) TO STDOUT").format(
+                cols=qcols(t.cols, "t"), frm=t.from_clause, eq=_key_eq(t, "t", "b")),
+            d.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
+        s.execute("DROP TABLE chmig_batch")
+        d.execute("DROP TABLE chmig_batch")
+        return n
+
+    def round(self) -> int:
+        """Apply one round across all tables. Returns keys applied."""
+        s, d = self.src, self.dst
+        s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        d.execute("BEGIN")
+        try:
+            if self.replica_role:
+                d.execute("SET LOCAL session_replication_role = replica")
+            applied = 0
+            self.saturated = False
+            truncated = s.execute(f"DELETE FROM {SCHEMA}.truncates RETURNING relid::bigint").fetchall()
+            for oid in dict.fromkeys(r[0] for r in truncated):
+                t = self.by_oid.get(oid)
+                if t:
+                    log.info("applying TRUNCATE of %s", t.fqn)
+                    self._truncate_target(t)
+                    applied += 1
+            for t in self.tables:
+                applied += self._apply_table(t)
+            d.execute("COMMIT")
+            s.execute("COMMIT")
+        except BaseException:
+            for c in (d, s):
+                try:
+                    c.execute("ROLLBACK")
+                except psycopg.Error:
+                    pass
+            raise
+        self.applied_total += applied
+        return applied
+
+    def drain(self, until_empty: bool = False) -> int:
+        """Apply until caught up.
+
+        Default: stop once a round no longer hits the per-table batch limit,
+        i.e. the backlog that existed has been applied (terminates under live
+        traffic). until_empty=True (used at cutover, when writes are frozen)
+        keeps going until two consecutive rounds find nothing at all.
+        """
+        total, idle = 0, 0
+        while True:
+            n = self.round()
+            total += n
+            if until_empty:
+                idle = idle + 1 if n == 0 else 0
+                if idle >= 2:
+                    return total
+            elif not self.saturated:
+                return total
+
+    def run_forever(self, interval: float = 1.0, stop=None, report_every: float = 30.0) -> None:
+        last_report, since = time.time(), 0
+        backoff = interval
+        while not (stop and stop()):
+            try:
+                n = self.round()
+                backoff = interval
+            except psycopg.errors.UniqueViolation as e:
+                # A unique value moved between rows that landed in different
+                # rounds. It resolves once the other row's change is applied;
+                # widen the batch so both land together.
+                log.warning("unique conflict while applying (%s); retrying with a larger batch",
+                            str(e).splitlines()[0])
+                self.batch *= 2
+                n = 0
+            except psycopg.OperationalError as e:
+                log.warning("connection problem (%s); reconnecting in %.0fs", e, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                self._reconnect()
+                continue
+            since += n
+            if time.time() - last_report >= report_every:
+                log.info("applied %s changes in the last %.0fs", f"{since:,}", time.time() - last_report)
+                last_report, since = time.time(), 0
+            if n == 0:
+                time.sleep(interval)
+
+    def _reconnect(self):
+        for c in (self.src, self.dst):
+            try:
+                if c is not None:
+                    c.close()
+            except Exception:
+                pass
+        self.src = psycopg.connect(self._src_url, autocommit=True, application_name="chmig-apply")
+        self.dst = psycopg.connect(self._dst_url, autocommit=True, application_name="chmig-apply")

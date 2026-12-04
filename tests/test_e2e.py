@@ -1,0 +1,237 @@
+"""End-to-end: setup -> copy under concurrent writes -> sync -> cutover -> verify -> cleanup.
+
+Needs two throwaway Postgres servers. Defaults match `tests/run-local-pg.sh`:
+  CHMIG_SRC_ADMIN  superuser URL on the source server (used to create the fixture)
+  CHMIG_DST_ADMIN  superuser URL on the target server
+The source database is owned by a NON-superuser role, like a Heroku credential.
+"""
+from __future__ import annotations
+
+import os
+import random
+import threading
+import time
+
+import psycopg
+import pytest
+
+from chmig.cli import main
+
+SRC_ADMIN = os.environ.get("CHMIG_SRC_ADMIN", "postgresql://postgres@localhost:5433/postgres")
+DST_ADMIN = os.environ.get("CHMIG_DST_ADMIN", "postgresql://postgres@localhost:5434/postgres")
+
+
+def _with_db(url, db, user=None, password=None):
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    d = conninfo_to_dict(url)
+    d["dbname"] = db
+    if user:
+        d["user"] = user
+    if password:
+        d["password"] = password
+    return make_conninfo(**d)
+
+
+SCHEMA_SQL = """
+CREATE SCHEMA billing;
+CREATE TABLE customers (id serial PRIMARY KEY, email text NOT NULL UNIQUE, name text, created_at timestamptz DEFAULT now());
+CREATE TABLE orders (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id int NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  qty int NOT NULL, price numeric(10,2) NOT NULL,
+  total numeric(12,2) GENERATED ALWAYS AS (qty * price) STORED,
+  note text, tags text[], meta jsonb);
+CREATE INDEX orders_customer_idx ON orders(customer_id);
+CREATE INDEX orders_meta_idx ON orders USING gin (meta);
+CREATE TABLE order_items (order_id bigint NOT NULL, line int NOT NULL, sku text, PRIMARY KEY (order_id, line));
+CREATE TABLE kv (k text PRIMARY KEY, v bytea);
+CREATE TABLE uniq_only (code text NOT NULL, val int, CONSTRAINT uniq_only_code UNIQUE (code));
+CREATE TABLE events (id bigint NOT NULL, at date NOT NULL, payload text, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE events_default PARTITION OF events DEFAULT;
+CREATE INDEX events_payload_idx ON events(payload);
+CREATE TABLE billing.invoices (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), amount int, status text);
+CREATE TABLE scratch (id int PRIMARY KEY, x int);
+CREATE SEQUENCE billing.invoice_no START 1000;
+"""
+
+SEED_SQL = """
+INSERT INTO customers(email, name) SELECT 'c'||g||'@x.io', 'cust '||g FROM generate_series(1,2000) g;
+INSERT INTO orders(customer_id, qty, price, note, tags, meta)
+  SELECT 1 + g % 2000, 1 + g % 7, (g % 100) + 0.99, repeat('n', g % 50), ARRAY['a','b'], jsonb_build_object('g', g)
+  FROM generate_series(1,50000) g;
+INSERT INTO order_items SELECT o, l, 'sku-'||o||'-'||l FROM generate_series(1,5000) o, generate_series(1,3) l;
+INSERT INTO kv SELECT 'k'||g, decode(md5(g::text),'hex') FROM generate_series(1,3000) g;
+INSERT INTO uniq_only SELECT 'code'||g, g FROM generate_series(1,500) g;
+INSERT INTO events SELECT g, DATE '2025-06-01' + (g % 500), 'p'||g FROM generate_series(1,20000) g;
+INSERT INTO billing.invoices(amount, status) SELECT g, 'open' FROM generate_series(1,1000) g;
+INSERT INTO scratch SELECT g, g FROM generate_series(1,1000) g;
+SELECT nextval('billing.invoice_no') FROM generate_series(1,25);
+"""
+
+
+@pytest.fixture()
+def dbs():
+    name = f"chmig_t{random.randint(0, 1_000_000)}"
+    with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+        a.execute("DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='heroku_app') THEN "
+                  "CREATE ROLE heroku_app LOGIN PASSWORD 'app'; END IF; "
+                  "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='heroku_other') THEN "
+                  "CREATE ROLE heroku_other LOGIN PASSWORD 'other'; END IF; END$$")
+        a.execute(f"CREATE DATABASE {name} OWNER heroku_app")
+    with psycopg.connect(DST_ADMIN, autocommit=True) as a:
+        a.execute(f"CREATE DATABASE {name}")
+    src = _with_db(SRC_ADMIN, name, "heroku_app", "app")
+    other = _with_db(SRC_ADMIN, name, "heroku_other", "other")
+    dst = _with_db(DST_ADMIN, name)
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute(SCHEMA_SQL)
+        c.execute(SEED_SQL)
+        # A second app credential, like a Heroku additional credential.
+        c.execute("GRANT USAGE ON SCHEMA public, billing TO heroku_other")
+        c.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public, billing TO heroku_other")
+    yield src, dst, other
+    for admin in (SRC_ADMIN, DST_ADMIN):
+        with psycopg.connect(admin, autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+class Writer(threading.Thread):
+    """Random OLTP + bulk traffic while the migration runs."""
+
+    def __init__(self, url, other_url):
+        super().__init__(daemon=True)
+        self.url, self.other_url = url, other_url
+        self.stop = threading.Event()
+        self.ops = 0
+        self.error = None
+
+    def run(self):
+        try:
+            with psycopg.connect(self.url, autocommit=True) as c, psycopg.connect(self.other_url, autocommit=True) as o:
+                rnd = random.Random(7)
+                while not self.stop.is_set():
+                    k = rnd.randint(1, 50000)
+                    op = rnd.randint(0, 11)
+                    if op == 0:
+                        c.execute("INSERT INTO orders(customer_id, qty, price, note) "
+                                  "SELECT id, 2, 3.5, 'live' FROM customers WHERE id >= %s ORDER BY id LIMIT 1",
+                                  (rnd.randint(1, 2000),))
+                    elif op == 1:
+                        c.execute("UPDATE orders SET qty = qty + 1, meta = jsonb_build_object('u', now()) WHERE id = %s", (k,))
+                    elif op == 2:
+                        c.execute("DELETE FROM orders WHERE id = %s", (k,))
+                    elif op == 3:  # bulk update through a statement trigger
+                        c.execute("UPDATE orders SET note = 'bulk' WHERE id BETWEEN %s AND %s", (k, k + 200))
+                    elif op == 4:  # primary key change
+                        c.execute("UPDATE order_items SET line = line + 100 WHERE order_id = %s AND line < 100", (k % 5000,))
+                    elif op == 5:  # partitioned: insert into parent and directly into a leaf
+                        c.execute("INSERT INTO events VALUES (%s, DATE '2026-03-01', 'live') ON CONFLICT DO NOTHING", (100000 + k,))
+                        c.execute("INSERT INTO events_2025 VALUES (%s, DATE '2025-02-01', 'leaf') ON CONFLICT DO NOTHING", (200000 + k,))
+                    elif op == 6:  # move a row across partitions
+                        c.execute("UPDATE events SET at = DATE '2026-07-01' WHERE id = %s AND at < '2026-01-01'", (k % 20000,))
+                    elif op == 7:
+                        o.execute("UPDATE billing.invoices SET status = 'paid', amount = amount + 1 "
+                                  "WHERE id = (SELECT id FROM billing.invoices ORDER BY random() LIMIT 1)")
+                    elif op == 8:
+                        o.execute("INSERT INTO kv VALUES (%s, '\\x00') ON CONFLICT (k) DO UPDATE SET v = '\\xff'",
+                                  (f"k{k % 4000}",))
+                    elif op == 9:  # unique value swap within one transaction
+                        with c.transaction():
+                            c.execute("UPDATE uniq_only SET code = 'tmp' WHERE code = 'code1'")
+                            c.execute("UPDATE uniq_only SET code = 'code1' WHERE code = 'code2'")
+                            c.execute("UPDATE uniq_only SET code = 'code2' WHERE code = 'tmp'")
+                    elif op == 10:
+                        c.execute("DELETE FROM customers WHERE id = %s", (rnd.randint(1, 2000),))  # cascades
+                    else:
+                        c.execute("SELECT nextval('billing.invoice_no')")
+                    self.ops += 1
+        except Exception as e:  # surfaced by the test
+            self.error = e
+
+
+def run(*args) -> int:
+    return main(list(args))
+
+
+def test_full_migration(dbs):
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+
+    assert run(*common, "preflight") == 0
+    assert run(*common, "setup") == 0
+
+    w = Writer(src, other)
+    w.start()
+    time.sleep(1)
+    # Truncate while capture is live but before the copy.
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("TRUNCATE scratch")
+        c.execute("INSERT INTO scratch SELECT g, -g FROM generate_series(1,50) g")
+    assert run(*common, "copy", "--workers", "3") == 0
+    for _ in range(3):
+        time.sleep(1)
+        assert run(*common, "sync", "--once") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("TRUNCATE scratch")
+        c.execute("INSERT INTO scratch SELECT g, g * 10 FROM generate_series(1,10) g")
+    time.sleep(1)
+    w.stop.set()
+    w.join()
+    assert w.error is None, w.error
+    assert w.ops > 100
+    print(f"writer ops during migration: {w.ops}")
+
+    # Deferred index came back and is valid (including the partitioned one).
+    with psycopg.connect(dst, autocommit=True) as d:
+        idx = {r[0]: r[1] for r in d.execute(
+            "SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname IN ('orders_customer_idx','orders_meta_idx','events_payload_idx')")}
+        assert idx == {"orders_customer_idx": True, "orders_meta_idx": True, "events_payload_idx": True}
+
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other", "--checksum") == 0
+
+    # Heroku is frozen for both app credentials; target sequence moved.
+    for url in (src, other):
+        with psycopg.connect(url, autocommit=True) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("UPDATE kv SET v = NULL WHERE k = 'k1'")
+    with psycopg.connect(src, autocommit=True) as s, psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT last_value FROM billing.invoice_no").fetchone()[0] == \
+            s.execute("SELECT last_value FROM billing.invoice_no").fetchone()[0]
+        # identity sequence synced: a new insert on target must not collide
+        d.execute("INSERT INTO orders(customer_id, qty, price) SELECT min(id), 1, 1 FROM customers")
+        assert d.execute("SELECT count(*) FROM scratch").fetchone()[0] == 10
+
+    assert run(*common, "revert") == 0
+    with psycopg.connect(other, autocommit=True) as c:
+        c.execute("UPDATE kv SET v = NULL WHERE k = 'k1'")
+
+    assert run(*common, "cleanup", "--target-too") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'chmig_%'").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM pg_namespace WHERE nspname = '_chmig'").fetchone()[0] == 0
+
+
+def test_preflight_blocks_table_without_key(dbs):
+    src, dst, _ = dbs
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE nokey (a int, b text)")
+    assert run("--source", src, "--target", dst, "preflight") == 2
+    assert run("--source", src, "--target", dst, "--exclude-table", "public.nokey", "preflight") == 0
+
+
+def test_resume_copy_after_partial_failure(dbs):
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    # Simulate an interrupted copy: one table half-loaded, marked in progress.
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("INSERT INTO kv VALUES ('k1', '\\x01'), ('zzz', NULL)")
+        d.execute("INSERT INTO _chmig.copy_progress(tbl, status) VALUES ('public.kv', 'copying')")
+    assert run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE kv SET v = '\\xaa' WHERE k = 'k2'")
+    assert run(*common, "sync", "--once") == 0
+    # 1 = only warnings (sequences are synced at cutover, not before)
+    assert run(*common, "verify", "--checksum") == 1

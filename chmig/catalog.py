@@ -1,0 +1,132 @@
+"""Discover which relations are in scope and how to identify their rows."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from psycopg import sql
+
+from .db import SCHEMA
+
+# Relations the migrator never touches: system schemas, our own bookkeeping,
+# schemas an extension was installed into (other than public), and tables
+# owned by an extension (e.g. PostGIS spatial_ref_sys). Mirrors the scope
+# rules earlier migrators settled on after field experience.
+SCOPE_SQL = f"""
+SELECT c.oid::bigint, n.nspname, c.relname, c.relkind
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p')
+  AND NOT c.relispartition
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', '{SCHEMA}')
+  AND left(n.nspname, 3) <> 'pg_'
+  AND n.nspname NOT IN (
+      SELECT en.nspname FROM pg_extension e
+      JOIN pg_namespace en ON en.oid = e.extnamespace
+      WHERE en.nspname NOT IN ('public', 'pg_catalog'))
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_depend d
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+  AND (%(schemas)s::text[] IS NULL OR n.nspname = ANY(%(schemas)s::text[]))
+ORDER BY n.nspname, c.relname
+"""
+
+# Primary key, else the first unique, non-partial, non-expression index whose
+# columns are all NOT NULL. Returned as (attname, type) in key order.
+KEY_SQL = """
+WITH idx AS (
+  SELECT i.indexrelid, i.indkey, i.indisprimary
+  FROM pg_index i
+  WHERE i.indrelid = %(oid)s::oid
+    AND (i.indisprimary OR i.indisunique)
+    AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indisvalid
+    AND NOT EXISTS (
+      SELECT 1 FROM unnest(i.indkey::int2[]) k
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k
+      WHERE NOT a.attnotnull)
+  ORDER BY i.indisprimary DESC, array_length(i.indkey::int2[], 1), i.indexrelid
+  LIMIT 1
+)
+SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+FROM idx, unnest(idx.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+JOIN pg_attribute a ON a.attrelid = %(oid)s::oid AND a.attnum = k.attnum
+ORDER BY k.ord
+"""
+
+COLS_SQL = """
+SELECT a.attname, a.attgenerated <> '' AS generated
+FROM pg_attribute a
+WHERE a.attrelid = %(oid)s::oid AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attnum
+"""
+
+
+@dataclass
+class Table:
+    oid: int
+    schema: str
+    name: str
+    kind: str  # 'r' plain table, 'p' partitioned parent
+    key: list[tuple[str, str]] = field(default_factory=list)  # (column, type)
+    cols: list[str] = field(default_factory=list)  # copyable (non-generated) columns
+    generated: list[str] = field(default_factory=list)
+
+    @property
+    def fqn(self) -> str:
+        return f"{self.schema}.{self.name}"
+
+    @property
+    def ident(self) -> sql.Composable:
+        return sql.Identifier(self.schema, self.name)
+
+    @property
+    def key_cols(self) -> list[str]:
+        return [k for k, _ in self.key]
+
+    @property
+    def delta(self) -> str:
+        return f"d_{self.oid}"
+
+    @property
+    def delta_ident(self) -> sql.Composable:
+        return sql.Identifier(SCHEMA, self.delta)
+
+    @property
+    def from_clause(self) -> sql.Composable:
+        # Partitioned parents are read through the parent so every partition
+        # (including ones created later) is covered; plain tables use ONLY so
+        # legacy inheritance children are not double counted.
+        if self.kind == "p":
+            return self.ident
+        return sql.SQL("ONLY {}").format(self.ident)
+
+
+def discover(conn, schemas: list[str] | None = None, exclude: list[str] | None = None) -> list[Table]:
+    exclude = set(exclude or [])
+    out: list[Table] = []
+    for oid, nsp, rel, kind in conn.execute(SCOPE_SQL, {"schemas": schemas}).fetchall():
+        if f"{nsp}.{rel}" in exclude:
+            continue
+        t = Table(oid=oid, schema=nsp, name=rel, kind=kind)
+        t.key = [(a, ty) for a, ty in conn.execute(KEY_SQL, {"oid": oid}).fetchall()]
+        for name, gen in conn.execute(COLS_SQL, {"oid": oid}).fetchall():
+            (t.generated if gen else t.cols).append(name)
+        out.append(t)
+    return out
+
+
+def schemas_of(tables: list[Table]) -> list[str]:
+    return sorted({t.schema for t in tables})
+
+
+def sequences(conn, schemas: list[str]) -> list[tuple[str, str]]:
+    rows = conn.execute(
+        f"""
+        SELECT n.nspname, c.relname FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind = 'S' AND n.nspname = ANY(%s) AND n.nspname <> '{SCHEMA}'
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                          AND d.objid = c.oid AND d.deptype = 'e')
+        ORDER BY 1, 2""",
+        (schemas,),
+    ).fetchall()
+    return [(a, b) for a, b in rows]

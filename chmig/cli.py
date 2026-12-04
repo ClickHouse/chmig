@@ -1,0 +1,277 @@
+"""chmig: migrate Heroku Postgres to ClickHouse managed Postgres with minimal downtime."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+
+import psycopg
+
+from . import capture, cutover as cut, logical, schema, target
+from .apply import Applier
+from .catalog import discover, schemas_of
+from .copy import initial_copy
+from .db import SCHEMA, server_version_num
+from .preflight import preflight
+from .verify import verify
+
+log = logging.getLogger("chmig")
+
+
+def _tables(args, src):
+    """After setup, the scope is pinned to what capture was installed on."""
+    have = src.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{SCHEMA}.tables",)).fetchone()[0]
+    found = discover(src, args.schema, args.exclude_table)
+    if not have:
+        return found
+    pinned = {r[0] for r in src.execute(f"SELECT relid::bigint FROM {SCHEMA}.tables").fetchall()}
+    extra = [t.fqn for t in found if t.oid not in pinned]
+    if extra:
+        log.warning("tables created after setup are NOT being replicated: %s", ", ".join(extra))
+    return [t for t in found if t.oid in pinned]
+
+
+def cmd_preflight(args):
+    return 2 if preflight(args.source, args.target, args.schema, args.exclude_table).failed else 0
+
+
+def cmd_setup(args):
+    if not args.force and preflight(args.source, args.target, args.schema, args.exclude_table).failed:
+        log.error("preflight failed; fix the FAIL items or pass --force")
+        return 2
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        tables = discover(src, args.schema, args.exclude_table)
+        if not args.skip_schema:
+            schema.copy_schema(args.source, args.target, server_version_num(dst), args.schema,
+                               save_to=args.save_schema)
+        target.ensure(dst)
+        if not args.no_defer_indexes and not args.skip_schema:
+            target.defer_indexes(dst, tables)
+        target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
+    capture.install(args.source, tables, lock_timeout=args.lock_timeout)
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        target.set_state(dst, "phase", "ready_to_copy")
+    log.info("setup complete: capture is live on %d tables. Next: chmig copy", len(tables))
+    return 0
+
+
+def cmd_copy(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        tables = _tables(args, src)
+        replica_role = bool(target.get_state(dst, "replica_role", True))
+        target.set_state(dst, "phase", "copying")
+    failed = initial_copy(args.source, args.target, tables, args.workers, replica_role)
+    if failed:
+        log.error("%d tables failed to copy: %s. Re-run `chmig copy` to retry just those.", len(failed),
+                  ", ".join(failed))
+        return 2
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        target.set_state(dst, "phase", "rebuilding_indexes")
+    bad = target.rebuild_indexes(args.target, args.index_workers, args.maintenance_work_mem)
+    if bad:
+        log.error("%d indexes failed to rebuild; fix and re-run `chmig rebuild-indexes`", len(bad))
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        target.set_state(dst, "phase", "replicating")
+    log.info("initial copy done. Start applying changes with: chmig sync")
+    return 1 if bad else 0
+
+
+def cmd_rebuild_indexes(args):
+    return 1 if target.rebuild_indexes(args.target, args.index_workers, args.maintenance_work_mem) else 0
+
+
+def cmd_sync(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        tables = _tables(args, src)
+        replica_role = bool(target.get_state(dst, "replica_role", True))
+        phase = target.get_state(dst, "phase")
+    if phase in ("ready_to_copy", "copying"):
+        log.error("initial copy has not finished (phase=%s); run `chmig copy` first", phase)
+        return 2
+    ap = Applier(args.source, args.target, tables, batch=args.batch, replica_role=replica_role)
+    try:
+        if args.once:
+            n = ap.drain()
+            log.info("applied %s changes; queue empty", f"{n:,}")
+        else:
+            stopping = {"v": False}
+            signal.signal(signal.SIGTERM, lambda *_: stopping.__setitem__("v", True))
+            log.info("applying changes continuously (Ctrl-C to stop; the queue keeps filling safely)")
+            try:
+                ap.run_forever(interval=args.interval, stop=lambda: stopping["v"])
+            except KeyboardInterrupt:
+                pass
+    finally:
+        ap.close()
+    return 0
+
+
+def cmd_status(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        tables = _tables(args, src)
+        out = {"phase": target.get_state(dst, "phase", "not set up")}
+        try:
+            out["copy"] = {s: n for s, n in dst.execute(
+                f"SELECT status, count(*) FROM {SCHEMA}.copy_progress GROUP BY 1").fetchall()}
+            out["copy"]["tables_in_scope"] = len(tables)
+            out["deferred_indexes"] = {s: n for s, n in dst.execute(
+                f"SELECT status, count(*) FROM {SCHEMA}.deferred_indexes GROUP BY 1").fetchall()}
+        except psycopg.errors.UndefinedTable:
+            pass
+        try:
+            q = capture.pending(src, tables)
+            out["queued_keys_total"] = sum(q.values())
+            out["queued_keys_top"] = dict(sorted(q.items(), key=lambda kv: -kv[1])[:10])
+            out["queue_size_mb"] = round(src.execute(
+                "SELECT coalesce(sum(pg_total_relation_size(c.oid)),0)::bigint FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s", (SCHEMA,)).fetchone()[0] / 1e6, 1)
+        except psycopg.errors.UndefinedTable:
+            pass
+    print(json.dumps(out, indent=2, default=str))
+    return 0
+
+
+def cmd_cutover(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        tables = _tables(args, src)
+        replica_role = bool(target.get_state(dst, "replica_role", True))
+    cut.cutover(args.source, args.target, tables, args.role, replica_role, args.wait_timeout)
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        target.set_state(dst, "phase", "switched")
+    if not args.no_verify:
+        return verify(args.source, args.target, tables, checksum=args.checksum)
+    return 0
+
+
+def cmd_revert(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        cut.unfreeze_writes(src)
+        target.set_state(dst, "phase", "replicating")
+    log.info("writes restored on Heroku. Restart `chmig sync` to keep the target current.")
+    return 0
+
+
+def cmd_verify(args):
+    with psycopg.connect(args.source, autocommit=True) as src:
+        tables = _tables(args, src)
+    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout)
+
+
+def cmd_cleanup(args):
+    with psycopg.connect(args.source, autocommit=True) as src:
+        left = src.execute(f"SELECT count(*) FROM {SCHEMA}.revoked").fetchone()[0] \
+            if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0] else 0
+        if left and not args.keep_frozen:
+            log.info("Heroku writes are still frozen; cleanup keeps them frozen (use `chmig revert` first to undo)")
+        capture.remove(src)
+    if args.target_too:
+        with psycopg.connect(args.target, autocommit=True) as dst:
+            dst.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+            log.info("dropped %s bookkeeping schema from target", SCHEMA)
+    return 0
+
+
+def cmd_logical(args):
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        if args.action == "setup":
+            schema.copy_schema(args.source, args.target, server_version_num(dst), args.schema)
+            logical.subscribe(args.source, args.target, args.publication)
+        elif args.action == "status":
+            print(json.dumps(logical.status(dst), indent=2))
+        elif args.action == "cutover":
+            with psycopg.connect(args.app_source or args.source, autocommit=True) as app_src:
+                tables = discover(app_src, args.schema, args.exclude_table)
+                cut.freeze_writes(app_src, tables, args.role)
+                with psycopg.connect(args.source, autocommit=True) as pub:
+                    logical.wait_caught_up(pub, dst)
+                cut.sync_sequences(app_src, dst, schemas_of(tables))
+        elif args.action == "drop":
+            logical.drop(dst)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="chmig", description=__doc__)
+    p.add_argument("--source", default=os.environ.get("HEROKU_URL"), help="Heroku Postgres URL (env HEROKU_URL)")
+    p.add_argument("--target", default=os.environ.get("TARGET_URL"),
+                   help="ClickHouse managed Postgres URL, direct port not the pooler (env TARGET_URL)")
+    p.add_argument("--schema", action="append", help="limit to this schema (repeatable; default: all app schemas)")
+    p.add_argument("--exclude-table", action="append", help="schema.table to leave out (repeatable)")
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("preflight", help="read-only readiness checks").set_defaults(fn=cmd_preflight)
+
+    s = sub.add_parser("setup", help="copy schema, defer indexes, install change capture")
+    s.add_argument("--skip-schema", action="store_true")
+    s.add_argument("--no-defer-indexes", action="store_true")
+    s.add_argument("--save-schema", metavar="FILE")
+    s.add_argument("--lock-timeout", default="3s")
+    s.add_argument("--force", action="store_true", help="continue despite preflight failures")
+    s.set_defaults(fn=cmd_setup)
+
+    for name, fn, hlp in (("copy", cmd_copy, "initial parallel copy, then index rebuild"),
+                          ("rebuild-indexes", cmd_rebuild_indexes, "retry deferred index builds")):
+        c = sub.add_parser(name, help=hlp)
+        c.add_argument("--workers", type=int, default=4)
+        c.add_argument("--index-workers", type=int, default=4)
+        c.add_argument("--maintenance-work-mem", default="1GB")
+        c.set_defaults(fn=fn)
+
+    y = sub.add_parser("sync", help="apply queued changes continuously")
+    y.add_argument("--batch", type=int, default=20000, help="max keys per table per round")
+    y.add_argument("--interval", type=float, default=1.0, help="seconds to sleep when idle")
+    y.add_argument("--once", action="store_true", help="drain the queue and exit")
+    y.set_defaults(fn=cmd_sync)
+
+    sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
+
+    c = sub.add_parser("cutover", help="freeze Heroku writes, final drain, sync sequences, verify")
+    c.add_argument("--role", action="append", help="app role(s) to freeze (default: the source URL's user)")
+    c.add_argument("--wait-timeout", type=float, default=120)
+    c.add_argument("--checksum", action="store_true")
+    c.add_argument("--no-verify", action="store_true")
+    c.set_defaults(fn=cmd_cutover)
+
+    sub.add_parser("revert", help="restore Heroku write privileges after a cutover").set_defaults(fn=cmd_revert)
+
+    v = sub.add_parser("verify", help="compare row counts (and optionally checksums)")
+    v.add_argument("--checksum", action="store_true")
+    v.add_argument("--timeout", type=int, default=300)
+    v.set_defaults(fn=cmd_verify)
+
+    c = sub.add_parser("cleanup", help="remove triggers and bookkeeping from Heroku")
+    c.add_argument("--target-too", action="store_true", help="also drop the _chmig schema on the target")
+    c.add_argument("--keep-frozen", action="store_true")
+    c.set_defaults(fn=cmd_cleanup)
+
+    lg = sub.add_parser("logical", help="native logical replication (Heroku Postgres Advanced only)")
+    lg.add_argument("action", choices=["setup", "status", "cutover", "drop"])
+    lg.add_argument("--publication", default="chmig")
+    lg.add_argument("--app-source", help="non-publisher URL for freezing writes at cutover")
+    lg.add_argument("--role", action="append")
+    lg.set_defaults(fn=cmd_logical)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
+    if not args.source or not args.target:
+        log.error("--source/HEROKU_URL and --target/TARGET_URL are required")
+        return 2
+    try:
+        return args.fn(args) or 0
+    except Exception as e:
+        log.error("%s", e)
+        if args.verbose:
+            raise
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
