@@ -50,6 +50,7 @@ class Applier:
         self.replica_role = replica_role
         self.applied_total = 0
         self.saturated = False
+        self.rounds_idle = 0
 
     def close(self):
         self.src.close()
@@ -65,51 +66,80 @@ class Applier:
             self.dst.execute("ROLLBACK TO SAVEPOINT trunc")
             self.dst.execute(sql.SQL("DELETE FROM {}").format(t.ident))
 
+    def _pending(self) -> set[int]:
+        """One round trip: which tables have queued keys (0 = a TRUNCATE is queued).
+
+        Runs as the first statement of the round's REPEATABLE READ transaction,
+        so it sees the same snapshot as the DELETEs that follow. Idle rounds and
+        tables with nothing queued then cost no further round trips at all,
+        which matters when the migrator sits far from Heroku or the target.
+        """
+        probes = [sql.SQL("SELECT 0::bigint WHERE EXISTS (SELECT 1 FROM {}.truncates)").format(
+            sql.Identifier(SCHEMA))]
+        probes += [sql.SQL("SELECT {}::bigint WHERE EXISTS (SELECT 1 FROM {})").format(
+            sql.Literal(t.oid), t.delta_ident) for t in self.tables]
+        found: set[int] = set()
+        for i in range(0, len(probes), 500):
+            q = sql.SQL(" UNION ALL ").join(probes[i:i + 500])
+            found.update(r[0] for r in self.src.execute(q).fetchall())
+        return found
+
     def _apply_table(self, t: Table) -> int:
         s, d = self.src, self.dst
-        s.execute(sql.SQL(
-            "CREATE TEMP TABLE chmig_batch ON COMMIT DROP AS "
+        # Per-table temp names (dropped at commit) avoid explicit DROPs, and the
+        # CREATE ... AS row count avoids a separate count(*): fewer round trips.
+        batch = sql.Identifier(f"chmig_b_{t.oid}")
+        cur = s.execute(sql.SQL(
+            "CREATE TEMP TABLE {b} ON COMMIT DROP AS "
             "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
             "RETURNING {k}) SELECT DISTINCT {k} FROM q"
-        ).format(delta=t.delta_ident, n=sql.Literal(self.batch), k=qcols(t.key_cols)))
-        n = s.execute("SELECT count(*) FROM chmig_batch").fetchone()[0]
+        ).format(b=batch, delta=t.delta_ident, n=sql.Literal(self.batch), k=qcols(t.key_cols)))
+        n = cur.rowcount
         if n >= self.batch:
             self.saturated = True
-        if n == 0:
-            s.execute("DROP TABLE chmig_batch")
+        if n <= 0:
             return 0
-        d.execute(sql.SQL("CREATE TEMP TABLE chmig_batch ({}) ON COMMIT DROP").format(_key_defs(t)))
-        stream_copy(s.cursor(), sql.SQL("COPY chmig_batch TO STDOUT"),
-                    d.cursor(), sql.SQL("COPY chmig_batch FROM STDIN"))
-        d.execute(sql.SQL("DELETE FROM {} t USING chmig_batch b WHERE {}").format(t.ident, _key_eq(t, "t", "b")))
+        d.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(batch, _key_defs(t)))
+        stream_copy(s.cursor(), sql.SQL("COPY {} TO STDOUT").format(batch),
+                    d.cursor(), sql.SQL("COPY {} FROM STDIN").format(batch))
+        d.execute(sql.SQL("DELETE FROM {} t USING {} b WHERE {}").format(t.ident, batch, _key_eq(t, "t", "b")))
         stream_copy(
             s.cursor(),
-            sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN chmig_batch b ON {eq}) TO STDOUT").format(
-                cols=qcols(t.cols, "t"), frm=t.from_clause, eq=_key_eq(t, "t", "b")),
+            sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN {b} b ON {eq}) TO STDOUT").format(
+                cols=qcols(t.cols, "t"), frm=t.from_clause, b=batch, eq=_key_eq(t, "t", "b")),
             d.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
-        s.execute("DROP TABLE chmig_batch")
-        d.execute("DROP TABLE chmig_batch")
         return n
 
     def round(self) -> int:
         """Apply one round across all tables. Returns keys applied."""
         s, d = self.src, self.dst
+        self.saturated = False
         s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        try:
+            pending = self._pending()
+        except BaseException:
+            s.execute("ROLLBACK")
+            raise
+        if not pending:
+            s.execute("COMMIT")
+            self.rounds_idle += 1
+            return 0
         d.execute("BEGIN")
         try:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
             applied = 0
-            self.saturated = False
-            truncated = s.execute(f"DELETE FROM {SCHEMA}.truncates RETURNING relid::bigint").fetchall()
-            for oid in dict.fromkeys(r[0] for r in truncated):
-                t = self.by_oid.get(oid)
-                if t:
-                    log.info("applying TRUNCATE of %s", t.fqn)
-                    self._truncate_target(t)
-                    applied += 1
+            if 0 in pending:
+                truncated = s.execute(f"DELETE FROM {SCHEMA}.truncates RETURNING relid::bigint").fetchall()
+                for oid in dict.fromkeys(r[0] for r in truncated):
+                    t = self.by_oid.get(oid)
+                    if t:
+                        log.info("applying TRUNCATE of %s", t.fqn)
+                        self._truncate_target(t)
+                        applied += 1
             for t in self.tables:
-                applied += self._apply_table(t)
+                if t.oid in pending:
+                    applied += self._apply_table(t)
             d.execute("COMMIT")
             s.execute("COMMIT")
         except BaseException:
