@@ -17,5 +17,6 @@ RUN pip install --no-cache-dir .
 
 RUN useradd -m chmig
 USER chmig
-ENTRYPOINT ["chmig"]
-CMD ["--help"]
+# No ENTRYPOINT, so Heroku (heroku.yml `run:`) and `docker run IMAGE chmig ...`
+# can both name the command.
+CMD ["chmig", "--help"]
