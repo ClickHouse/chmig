@@ -53,6 +53,7 @@ class Applier:
         self.replica_role = replica_role
         self.applied_total = 0
         self.saturated = False
+        self.blocked = False  # last round hit a lock timeout
         self.rounds_idle = 0
 
     def close(self):
@@ -134,6 +135,7 @@ class Applier:
     def _round(self) -> int:
         s, d = self.src, self.dst
         self.saturated = False
+        self.blocked = False
         pending = self._pending()
         if not pending:
             self.rounds_idle += 1
@@ -158,7 +160,9 @@ class Applier:
             except psycopg.Error:
                 pass  # keep the original exception, not a secondary one
             if isinstance(e, psycopg.errors.LockNotAvailable):
-                log.info("a table is locked (TRUNCATE or DDL running); retrying next round")
+                # Not an empty queue: drain() must keep going, not stop here.
+                log.info("a table is locked (TRUNCATE or DDL running); retrying")
+                self.blocked = True
                 return 0
             raise
         d.execute("BEGIN")
@@ -166,7 +170,11 @@ class Applier:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
             applied = 0
-            if 0 in pending:
+            # Always consume TRUNCATE markers inside the snapshot, not only when
+            # the probe saw one: a TRUNCATE that committed between the probe and
+            # the snapshot must be applied before this round's keys, or the next
+            # round would truncate rows whose keys this round already used.
+            if pending:
                 truncated = s.execute(f"DELETE FROM {SCHEMA}.truncates RETURNING relid::bigint").fetchall()
                 for oid in dict.fromkeys(r[0] for r in truncated):
                     t = self.by_oid.get(oid)
@@ -201,6 +209,9 @@ class Applier:
         while True:
             n = self.round()
             total += n
+            if self.blocked:
+                time.sleep(0.5)
+                continue
             if until_empty:
                 idle = idle + 1 if n == 0 else 0
                 if idle >= 2:

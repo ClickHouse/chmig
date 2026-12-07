@@ -121,7 +121,8 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
     with psycopg.connect(src_url, autocommit=True, application_name="chmig-copy") as src, \
          psycopg.connect(dst_url, autocommit=True, application_name="chmig-copy") as dst:
         dedup = c.table.fqn in _DEDUP_TABLES
-        for attempt in range(1, RETRIES + 1):
+        attempt = 0
+        while True:
             try:
                 return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup)
             except errors.UniqueViolation:
@@ -135,7 +136,9 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 log.info("%s chunk %d/%d: duplicate key (row moved during copy), redoing with dedup",
                          c.part, c.index + 1, c.count)
             except (errors.DeadlockDetected, errors.SerializationFailure) as e:
-                if attempt == RETRIES:
+                # Switching to dedup above is not an attempt; only these count.
+                attempt += 1
+                if attempt >= RETRIES:
                     raise
                 log.info("%s chunk %d/%d: %s, retrying", c.part, c.index + 1, c.count, type(e).__name__)
                 time.sleep(0.2 * attempt)
@@ -143,7 +146,6 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 for conn in (src, dst):
                     if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                         conn.execute("ROLLBACK")
-        raise RuntimeError(f"{c.part} chunk {c.index}: gave up after {RETRIES} attempts")
 
 
 def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) -> tuple[int, int, bool]:

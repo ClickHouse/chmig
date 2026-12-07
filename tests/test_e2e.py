@@ -262,6 +262,55 @@ def test_copy_chunk_redone_with_dedup_on_duplicate_key(dbs):
     assert run(*common, "verify", "--checksum") == 1  # warnings only: sequences sync at cutover
 
 
+def _applier(src, dst):
+    from chmig.apply import Applier
+    from chmig.catalog import discover
+    with psycopg.connect(src, autocommit=True) as c:
+        tables = discover(c)
+    return Applier(src, dst, tables, replica_role=True), {t.fqn: t for t in tables}
+
+
+def _scratch(url):
+    with psycopg.connect(url, autocommit=True) as c:
+        return sorted(c.execute("SELECT id, x FROM scratch").fetchall())
+
+
+def test_truncate_committed_after_probe_is_applied_first(dbs):
+    """A TRUNCATE landing between the round's probe and its snapshot must be
+    applied in that round, before the keys written after it."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("TRUNCATE scratch")
+        c.execute("INSERT INTO scratch VALUES (1000, 1)")
+    ap, by_name = _applier(src, dst)
+    real = ap._pending
+    ap._pending = lambda: real() - {0}  # the probe ran just before the TRUNCATE committed
+    ap.round()
+    ap._pending = real
+    ap.drain(until_empty=True)
+    assert _scratch(dst) == _scratch(src) == [(1000, 1)]
+    ap.close()
+
+
+def test_lock_timeout_does_not_end_drain(dbs):
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (2000, 2)")
+    ap, _ = _applier(src, dst)
+    holder = psycopg.connect(src)
+    holder.execute("LOCK TABLE scratch IN ACCESS EXCLUSIVE MODE")  # like a long TRUNCATE or DDL
+    import threading
+    threading.Timer(3.0, holder.rollback).start()
+    assert ap.drain() >= 1  # waits out the lock instead of reporting an empty queue
+    assert (2000, 2) in _scratch(dst)
+    holder.close()
+    ap.close()
+
+
 def _wait(pred, timeout=60, step=0.3):
     deadline = time.time() + timeout
     while time.time() < deadline:
