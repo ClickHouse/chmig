@@ -19,10 +19,27 @@ def test_graceful_stop_only_for_long_running_commands():
 def test_sigterm_handler_matches_command(monkeypatch):
     monkeypatch.setattr(cli, "_tables", lambda *a: (_ for _ in ()).throw(RuntimeError("no db")))
     cli.main(["--source", "x", "--target", "y", "copy"])  # fails fast: no database
-    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    # Not SIG_DFL: the kernel ignores default-action signals sent to PID 1.
+    assert signal.getsignal(signal.SIGTERM) is cli._exit_on_sigterm
     cli.main(["--source", "x", "--target", "y", "sync"])
-    assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    handler = signal.getsignal(signal.SIGTERM)
+    assert handler not in (signal.SIG_DFL, cli._exit_on_sigterm)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+def test_one_shot_sigterm_exits(tmp_path):
+    """SIGTERM ends a one-shot command blocked in Python with exit 143."""
+    import os, subprocess, sys, time
+    code = (
+        "import signal, time, chmig.cli as c\n"
+        "signal.signal(signal.SIGTERM, c._exit_on_sigterm)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert p.stdout.readline().strip() == "ready"
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(timeout=5) == 143
 
 
 def test_ctrl_c_in_sync_stops_run(monkeypatch):

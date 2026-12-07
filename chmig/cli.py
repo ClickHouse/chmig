@@ -334,6 +334,10 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _exit_on_sigterm(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def graceful_stop(args) -> bool:
     return args.cmd == "run" or (args.cmd == "sync" and not args.once)
 
@@ -348,9 +352,11 @@ def main(argv=None) -> int:
             signal.signal(signal.SIGTERM, lambda *_: STOP.set())
         else:
             # One-shot commands (copy, setup, cutover, sync --once, ...) never
-            # check STOP, so they keep the default: SIGTERM stops them at once.
-            # Everything they do is safe to interrupt and re-run.
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            # check STOP, so SIGTERM must end them at once. SIG_DFL is not
+            # enough: in a container chmig is often PID 1, and the kernel
+            # drops default-action signals for PID 1. Raise SystemExit
+            # instead. Everything they do is safe to interrupt and re-run.
+            signal.signal(signal.SIGTERM, _exit_on_sigterm)
     if not args.source or not args.target:
         log.error("--source/HEROKU_URL and --target/TARGET_URL are required")
         return 2
