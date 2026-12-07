@@ -50,9 +50,11 @@ class Applier:
         self.tables = tables
         self.by_oid = {t.oid: t for t in tables}
         self.batch = batch
+        self.base_batch = batch
         self.replica_role = replica_role
         self.applied_total = 0
         self.saturated = False
+        self.blocked = False  # last round hit a lock timeout
         self.rounds_idle = 0
 
     def close(self):
@@ -72,10 +74,10 @@ class Applier:
     def _pending(self) -> set[int]:
         """One round trip: which tables have queued keys (0 = a TRUNCATE is queued).
 
-        Runs as the first statement of the round's REPEATABLE READ transaction,
-        so it sees the same snapshot as the DELETEs that follow. Idle rounds and
-        tables with nothing queued then cost no further round trips at all,
-        which matters when the migrator sits far from Heroku or the target.
+        Runs before the round's transaction. A key it sees is committed, so the
+        round's snapshot sees it too. Idle rounds and tables with nothing queued
+        then cost no further round trips, which matters when the migrator sits
+        far from the source or the target.
         """
         probes = [sql.SQL("SELECT 0::bigint WHERE EXISTS (SELECT 1 FROM {}.truncates)").format(
             sql.Identifier(SCHEMA))]
@@ -134,25 +136,46 @@ class Applier:
     def _round(self) -> int:
         s, d = self.src, self.dst
         self.saturated = False
+        self.blocked = False
+        pending = self._pending()
+        if not pending:
+            self.rounds_idle += 1
+            return 0
+        # TRUNCATE is not MVCC-safe: one that commits after this round's
+        # snapshot would make its table look empty to the round, which would
+        # then delete the queued keys on the target. ACCESS SHARE locks taken
+        # before the snapshot exists (LOCK does not take one) mean any TRUNCATE
+        # of these tables either committed first, with its marker visible, or
+        # waits for the round to finish. pg_dump does the same; the fix comes
+        # from pg_triggerfish.
+        locked = [t.ident for t in self.tables if t.oid in pending]
         s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         try:
-            pending = self._pending()
-        except BaseException:
+            if locked:
+                s.execute("SET LOCAL lock_timeout = '2s'")
+                s.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(sql.SQL(", ").join(locked)))
+                s.execute("SET LOCAL lock_timeout = 0")
+        except BaseException as e:
             try:
                 s.execute("ROLLBACK")
             except psycopg.Error:
                 pass  # keep the original exception, not a secondary one
+            if isinstance(e, psycopg.errors.LockNotAvailable):
+                # Not an empty queue: drain() must keep going, not stop here.
+                log.info("a table is locked (TRUNCATE or DDL running); retrying")
+                self.blocked = True
+                return 0
             raise
-        if not pending:
-            s.execute("COMMIT")
-            self.rounds_idle += 1
-            return 0
         d.execute("BEGIN")
         try:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
             applied = 0
-            if 0 in pending:
+            # Always consume TRUNCATE markers inside the snapshot, not only when
+            # the probe saw one: a TRUNCATE that committed between the probe and
+            # the snapshot must be applied before this round's keys, or the next
+            # round would truncate rows whose keys this round already used.
+            if pending:
                 truncated = s.execute(f"DELETE FROM {SCHEMA}.truncates RETURNING relid::bigint").fetchall()
                 for oid in dict.fromkeys(r[0] for r in truncated):
                     t = self.by_oid.get(oid)
@@ -187,6 +210,10 @@ class Applier:
         while True:
             n = self.round()
             total += n
+            if self.blocked:
+                idle = 0  # a blocked round saw nothing: it must not count toward the empty streak
+                time.sleep(0.5)
+                continue
             if until_empty:
                 idle = idle + 1 if n == 0 else 0
                 if idle >= 2:
@@ -201,13 +228,15 @@ class Applier:
             try:
                 n = self.round()
                 backoff = interval
+                if n and not self.blocked:
+                    self.batch = self.base_batch  # the conflict landed; back to the normal batch
             except psycopg.errors.UniqueViolation as e:
                 # A unique value moved between rows that landed in different
                 # rounds. It resolves once the other row's change is applied;
                 # widen the batch so both land together.
                 log.warning("unique conflict while applying (%s); retrying with a larger batch",
                             str(e).splitlines()[0])
-                self.batch *= 2
+                self.batch *= 2  # until both rows' keys fall in one round; reset once a round lands
                 n = 0
             except psycopg.errors.SerializationFailure:
                 # Another applier consumed the same keys concurrently. Safe to

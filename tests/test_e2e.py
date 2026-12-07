@@ -155,7 +155,9 @@ def run(*args) -> int:
     return main(list(args))
 
 
-def test_full_migration(dbs):
+@pytest.mark.parametrize("copy_mode", [["--chunk-mb", "0.02"], ["--consistent-snapshot"]],
+                         ids=["tiny-chunks", "consistent-snapshot"])
+def test_full_migration(dbs, copy_mode):
     src, dst, other = dbs
     common = ["--source", src, "--target", dst]
 
@@ -169,7 +171,10 @@ def test_full_migration(dbs):
     with psycopg.connect(src, autocommit=True) as c:
         c.execute("TRUNCATE scratch")
         c.execute("INSERT INTO scratch SELECT g, -g FROM generate_series(1,50) g")
-    assert run(*common, "copy", "--workers", "3") == 0
+    assert run(*common, "copy", "--workers", "3", *copy_mode) == 0
+    if copy_mode[0] == "--chunk-mb":
+        with psycopg.connect(dst, autocommit=True) as d:
+            assert d.execute("SELECT max(chunks) FROM _chmig.copy_plan").fetchone()[0] > 1
     for _ in range(3):
         time.sleep(1)
         assert run(*common, "sync", "--once") == 0
@@ -235,6 +240,191 @@ def test_resume_copy_after_partial_failure(dbs):
     assert run(*common, "sync", "--once") == 0
     # 1 = only warnings (sequences are synced at cutover, not before)
     assert run(*common, "verify", "--checksum") == 1
+
+
+def test_copy_chunk_redone_with_dedup_on_duplicate_key(dbs):
+    """A row read twice (it moved to another chunk mid-copy) must not fail the copy."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        row = c.execute("SELECT k, v FROM kv ORDER BY k LIMIT 1").fetchone()
+    with psycopg.connect(dst, autocommit=True) as d:
+        # Pretend an earlier chunk of kv already landed this row.
+        d.execute("SET session_replication_role = replica")
+        d.execute("INSERT INTO kv VALUES (%s, %s)", row)
+        d.execute("CREATE TABLE IF NOT EXISTS _chmig.copy_chunks (unit text PRIMARY KEY, tbl text NOT NULL, "
+                  "rows bigint, bytes bigint, dedup bool NOT NULL DEFAULT false, finished_at timestamptz NOT NULL DEFAULT now())")
+        d.execute("INSERT INTO _chmig.copy_chunks (unit, tbl, rows, bytes) VALUES ('public.kv#elsewhere', 'public.kv', 1, 1)")
+    assert run(*common, "copy") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT dedup FROM _chmig.copy_chunks WHERE unit = 'public.kv#0'").fetchone()[0] is True
+    assert run(*common, "verify", "--checksum") == 1  # warnings only: sequences sync at cutover
+
+
+def _after_first_chunk(monkeypatch, part, fn):
+    """Run fn on the source right after the first chunk of `part` commits."""
+    import chmig.copy as cp
+    real, fired = cp._copy_once, []
+
+    def wrapped(*a, **kw):
+        out = real(*a, **kw)
+        if a[2].part == part and not fired:
+            fired.append(1)
+            fn()
+        return out
+    monkeypatch.setattr(cp, "_copy_once", wrapped)
+
+
+def _counts(url, q):
+    with psycopg.connect(url, autocommit=True) as c:
+        return c.execute(q).fetchall()
+
+
+def test_rewrite_during_copy_redoes_the_table(dbs, monkeypatch):
+    """VACUUM FULL between chunks moves rows into chunks already copied without
+    queueing them; the copy must notice and copy that table again."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE rw (id int PRIMARY KEY, pad text)")
+        c.execute("INSERT INTO rw SELECT g, repeat('x', 200) FROM generate_series(1, 2000) g")
+    assert run(*common, "setup") == 0
+
+    def rewrite():
+        with psycopg.connect(src, autocommit=True) as c:
+            c.execute("DELETE FROM rw WHERE id <= 1000")
+            c.execute("VACUUM FULL rw")
+    _after_first_chunk(monkeypatch, "public.rw", rewrite)
+    assert run(*common, "copy", "--workers", "1", "--chunk-mb", "0.02") == 0
+    assert run(*common, "sync", "--once") == 0
+    q = "SELECT count(*), sum(id) FROM rw"
+    assert _counts(dst, q) == _counts(src, q)
+
+
+def test_unique_value_moving_between_chunks(dbs, monkeypatch):
+    """A unique (non-constraint) value handed from a copied row to an uncopied
+    one must not fail the copy or the index."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE u (id int PRIMARY KEY, email text, pad text)")
+        c.execute("CREATE UNIQUE INDEX u_email ON u (email)")
+        c.execute("INSERT INTO u SELECT g, 'e' || g, repeat('x', 200) FROM generate_series(1, 2000) g")
+    assert run(*common, "setup") == 0
+
+    def hand_over():
+        with psycopg.connect(src, autocommit=True) as c, c.transaction():
+            c.execute("UPDATE u SET email = 'gone' WHERE id = 1")
+            c.execute("UPDATE u SET email = 'e1' WHERE id = 2000")
+    _after_first_chunk(monkeypatch, "public.u", hand_over)
+    assert run(*common, "copy", "--workers", "1", "--chunk-mb", "0.02") == 0
+    assert run(*common, "sync", "--once") == 0
+    q = "SELECT id, email FROM u WHERE id IN (1, 2000) ORDER BY 1"
+    assert _counts(dst, q) == _counts(src, q) == [(1, "gone"), (2000, "e1")]
+
+
+def test_preflight_blocks_legacy_inheritance(dbs):
+    src, dst, _ = dbs
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE inh_parent (id int PRIMARY KEY, v int)")
+        c.execute("CREATE TABLE inh_child (PRIMARY KEY (id)) INHERITS (inh_parent)")
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "preflight") == 2
+    assert run(*common, "--exclude-table", "public.inh_parent", "--exclude-table", "public.inh_child",
+               "preflight") == 0
+
+
+def test_freeze_refuses_when_a_group_role_still_grants_writes(dbs):
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+        a.execute("DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='app_writers') THEN "
+                  "CREATE ROLE app_writers NOLOGIN; END IF; END$$")
+        a.execute("GRANT app_writers TO heroku_other")
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("GRANT INSERT ON kv TO app_writers")
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 2
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM _chmig.revoked").fetchone()[0] == 0  # writes restored
+        c.execute("REVOKE INSERT ON kv FROM app_writers")
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 0
+
+
+def _applier(src, dst):
+    from chmig.apply import Applier
+    from chmig.catalog import discover
+    with psycopg.connect(src, autocommit=True) as c:
+        tables = discover(c)
+    return Applier(src, dst, tables, replica_role=True), {t.fqn: t for t in tables}
+
+
+def _scratch(url):
+    with psycopg.connect(url, autocommit=True) as c:
+        return sorted(c.execute("SELECT id, x FROM scratch").fetchall())
+
+
+def test_truncate_committed_after_probe_is_applied_first(dbs):
+    """A TRUNCATE landing between the round's probe and its snapshot must be
+    applied in that round, before the keys written after it."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("TRUNCATE scratch")
+        c.execute("INSERT INTO scratch VALUES (1000, 1)")
+    ap, by_name = _applier(src, dst)
+    real = ap._pending
+    ap._pending = lambda: real() - {0}  # the probe ran just before the TRUNCATE committed
+    ap.round()
+    ap._pending = real
+    ap.drain(until_empty=True)
+    assert _scratch(dst) == _scratch(src) == [(1000, 1)]
+    ap.close()
+
+
+def test_lock_timeout_does_not_end_drain(dbs):
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (2000, 2)")
+    ap, _ = _applier(src, dst)
+    holder = psycopg.connect(src)
+    holder.execute("LOCK TABLE scratch IN ACCESS EXCLUSIVE MODE")  # like a long TRUNCATE or DDL
+    import threading
+    threading.Timer(3.0, holder.rollback).start()
+    assert ap.drain() >= 1  # waits out the lock instead of reporting an empty queue
+    assert (2000, 2) in _scratch(dst)
+    holder.close()
+    ap.close()
+
+
+def test_blocked_round_resets_empty_streak(dbs):
+    """until_empty needs two consecutive empty rounds; a lock timeout between
+    them must not count as one."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    ap, _ = _applier(src, dst)
+    real = ap._round
+    script = iter(["empty", "blocked", "empty_then_write"])
+
+    def fake():
+        step = next(script, "empty")
+        if step == "blocked":
+            ap.blocked = True
+            return 0
+        n = real()
+        if step == "empty_then_write":  # commits just after this round's probe
+            with psycopg.connect(src, autocommit=True) as c:
+                c.execute("INSERT INTO scratch VALUES (3000, 3)")
+        return n
+    ap._round = fake
+    ap.drain(until_empty=True)
+    assert (3000, 3) in _scratch(dst)
+    ap.close()
 
 
 def _wait(pred, timeout=60, step=0.3):
