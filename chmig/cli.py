@@ -17,6 +17,7 @@ from .catalog import discover, schemas_of
 from .copy import initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
+from .keycheck import check_keys
 from .verify import verify
 
 log = logging.getLogger("chmig")
@@ -66,6 +67,12 @@ def cmd_setup(args):
             target.defer_indexes(dst, tables)
             target.set_state(dst, "indexes_deferred", True)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
+    if not started and not args.skip_key_check:
+        if check_keys(args.source, tables, use_amcheck=not args.no_amcheck):
+            log.error("setup stopped: primary keys on the source are corrupt (see above). Nothing was "
+                      "installed on the source. Fix them, or pass --skip-key-check to migrate anyway "
+                      "(verify will then report the affected tables as mismatched)")
+            return 2
     capture.install(args.source, tables, lock_timeout=args.lock_timeout)
     if started:
         log.info("setup re-run: capture re-checked on %d tables; phase stays %s", len(tables), phase)
@@ -223,6 +230,12 @@ def cmd_revert(args):
     return 0
 
 
+def cmd_check_keys(args):
+    with psycopg.connect(args.source, autocommit=True) as src:
+        tables = discover(src, args.schema, args.exclude_table)
+    return 2 if check_keys(args.source, tables, use_amcheck=not args.no_amcheck) else 0
+
+
 def cmd_verify(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
@@ -283,6 +296,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--save-schema", metavar="FILE")
     s.add_argument("--lock-timeout", default="3s")
     s.add_argument("--force", action="store_true", help="continue despite preflight failures")
+    s.add_argument("--skip-key-check", action="store_true",
+                   help="skip the primary key integrity check (amcheck + heap duplicate scan) before capture")
+    s.add_argument("--no-amcheck", action="store_true", help="key check: heap duplicate scan only")
     s.set_defaults(fn=cmd_setup)
 
     for name, fn, hlp in (("copy", cmd_copy, "initial parallel copy, then index rebuild"),
@@ -312,6 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
     _copy_args(r, os.environ)
     r.add_argument("--batch", type=int, default=20000)
     r.add_argument("--interval", type=float, default=1.0)
+    r.add_argument("--skip-key-check", action="store_true",
+                   default=os.environ.get("CHMIG_SKIP_KEY_CHECK", "").lower() in ("1", "true", "yes"))
+    r.add_argument("--no-amcheck", action="store_true",
+                   default=os.environ.get("CHMIG_NO_AMCHECK", "").lower() in ("1", "true", "yes"))
     r.set_defaults(fn=cmd_run, skip_schema=False, no_defer_indexes=False, save_schema=None, once=False)
 
     sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
@@ -329,6 +349,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(fn=cmd_cutover)
 
     sub.add_parser("revert", help="restore source writes after a cutover").set_defaults(fn=cmd_revert)
+
+    k = sub.add_parser("check-keys", help="check source primary keys for corruption (amcheck + heap duplicate "
+                                          "scan); read-only apart from creating and dropping amcheck if allowed")
+    k.add_argument("--no-amcheck", action="store_true")
+    k.set_defaults(fn=cmd_check_keys)
 
     v = sub.add_parser("verify", help="compare source and target; exact while writes continue if capture is installed")
     v.add_argument("--checksum", action="store_true",

@@ -17,6 +17,7 @@ from psycopg import sql
 from .apply import Applier
 from .catalog import Table, schemas_of, sequences
 from .db import SCHEMA, qcols
+from .keycheck import NO_INDEX_SCANS
 
 # Same text form for every value on both sides, whatever each server's defaults.
 _SESSION = ("SET TimeZone = 'UTC'", "SET DateStyle = 'ISO, YMD'", "SET IntervalStyle = 'postgres'",
@@ -29,6 +30,8 @@ def _count(conn, t: Table, timeout_ms: int) -> int | None:
     try:
         with conn.transaction():
             conn.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_ms)))
+            for q in NO_INDEX_SCANS:  # count heap rows, not index entries
+                conn.execute(q)
             return conn.execute(sql.SQL("SELECT count(*) FROM {}").format(t.from_clause)).fetchone()[0]
     except psycopg.errors.QueryCanceled:
         return None
@@ -39,6 +42,8 @@ def _checksum(conn, t: Table, timeout_ms: int) -> str | None:
     try:
         with conn.transaction():
             conn.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_ms)))
+            for q in NO_INDEX_SCANS:
+                conn.execute(q)
             return conn.execute(_hash_sql(t)).fetchone()[1]
     except psycopg.errors.QueryCanceled:
         return None
@@ -76,6 +81,8 @@ def verify_exact(src_url: str, dst_url: str, tables: list[Table], timeout_s: int
             for q in _SESSION:
                 c.execute(q.replace("SET ", "SET LOCAL ", 1) if c is s else q)
         s.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_s * 1000)))
+        for q in NO_INDEX_SCANS:  # read the heap, so a corrupt source index cannot hide rows or duplicates
+            s.execute(q)
         d.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(timeout_s * 1000)))
         for t in tables:
             a = s.execute(_hash_sql(t)).fetchone()

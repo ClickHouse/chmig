@@ -79,6 +79,28 @@ writing with 4 clients during the copy:
 With an idle source, the chunked copy took 70 s, against 79 s for the
 snapshot mode. Reproduce with `bench/compare_tools.sh`.
 
+## Primary key corruption on the source
+
+Old Postgres releases, and collation changes under text keys, have left some
+Heroku databases with corrupt primary key indexes: two heap rows with one key,
+or heap rows the index does not point to. Left alone, the chunked copy's dedup
+path would keep one of two duplicates without saying so, and apply, which looks
+rows up through the index, would delete a row the index misses. So:
+
+- `setup` first runs `chmig check-keys` and stops, with nothing installed, if
+  it finds a problem. It runs amcheck's `bt_index_check(heapallindexed => true)`
+  on every primary key and unique index in scope, with `checkunique` on amcheck
+  1.4+ (PG 17+), creating and dropping the extension if the role may. It also
+  scans the heap for duplicate keys with index scans off, unless amcheck already
+  checked uniqueness. `--skip-key-check` overrides.
+- A consistent-snapshot copy treats a duplicate key as corruption and fails,
+  since rows cannot move under one snapshot.
+- Every verify reads the source heap with index scans off, so duplicates or rows
+  the index misses show up as a mismatch on that table.
+
+The fix belongs on the source: decide which duplicate is right, delete the
+others, then REINDEX.
+
 ## Exact verify while writes continue
 
 `chmig verify` takes the apply lock, applies one last round with no batch limit

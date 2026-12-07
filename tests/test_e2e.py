@@ -567,3 +567,53 @@ def test_exact_verify_while_writes_continue(dbs):
         d.execute("UPDATE orders SET qty = qty + 1 WHERE id = (SELECT min(id) FROM orders)")
     assert run(*common, "verify") == 2
     assert run(*common, "verify", "--static", "--checksum") == 2
+
+
+def _corrupt_pk(src):
+    """Reproduce a corrupt primary key: a second heap row with an existing key that the index never saw."""
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_t (id int PRIMARY KEY, v text)")
+        c.execute("INSERT INTO pk_t SELECT g, 'v' || g FROM generate_series(1, 100) g")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'pk_t_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO pk_t VALUES (5, 'duplicate')")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'pk_t_pkey'::regclass")
+    return admin
+
+
+def test_corrupt_primary_key_is_detected(dbs):
+    src, dst, _ = dbs
+    admin = _corrupt_pk(src)
+    common = ["--source", src, "--target", dst]
+    # The app role cannot create amcheck, so this is the heap duplicate scan.
+    assert run(*common, "check-keys") == 2
+    # As superuser amcheck runs too (and is dropped again afterwards).
+    from chmig.catalog import discover
+    from chmig.keycheck import check_keys
+    with psycopg.connect(admin, autocommit=True) as a:
+        tables = [t for t in discover(a) if t.name == "pk_t"]
+    problems = check_keys(admin, tables)
+    assert any("pk_t_pkey is corrupt" in p for p in problems), problems
+    with psycopg.connect(admin, autocommit=True) as a:
+        assert a.execute("SELECT count(*) FROM pg_extension WHERE extname = 'amcheck'").fetchone()[0] == 0
+    # setup refuses and installs nothing on the source.
+    assert run(*common, "setup") == 2
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'chmig%'").fetchone()[0] == 0
+    # Forced through, the copy keeps one of the two rows, and verify reports the table.
+    assert run(*common, "setup", "--skip-key-check") == 0
+    assert run(*common, "copy") == 0
+    assert run(*common, "verify") == 2
+    assert run(*common, "verify", "--static") == 2
+
+
+def test_consistent_snapshot_copy_fails_on_duplicate_key(dbs):
+    src, dst, _ = dbs
+    _corrupt_pk(src)
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup", "--skip-key-check") == 0
+    assert run(*common, "copy", "--consistent-snapshot") != 0

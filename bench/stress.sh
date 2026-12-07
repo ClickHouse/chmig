@@ -21,10 +21,16 @@ sampler() { # vacuum like autovacuum every 30s; record what it could not remove 
     echo "$(sq "select n_dead_tup from pg_stat_user_tables where relname='pgbench_accounts'") \
 $(sq "select coalesce(max(age(backend_xmin)),0) from pg_stat_activity where backend_xmin is not null")"; done; }
 
+# Only the pgbench tables with keys are in scope (pgbench_history has none; other tables are left out).
+EX=$(sq "select string_agg('--exclude-table ' || quote_ident(schemaname) || '.' || quote_ident(relname), ' ')
+  from pg_stat_user_tables where schemaname not like '\_chmig%' and relname not in ('pgbench_accounts','pgbench_branches','pgbench_tellers')")
+chmig() { command chmig $EX "$@"; }
+res "excluded: ${EX:-none}"
 res "source size=$(sq "select pg_size_pretty(pg_database_size(current_database()))") rows=$(sq "select count(*) from pgbench_accounts")"
 res "baseline_no_capture $(tps $SECS)"
 
-step setup chmig setup
+step check_keys chmig check-keys
+step setup chmig setup --skip-key-check  # just checked above
 pgbench -n -c 4 -j 4 -T 36000 -P 60 "$S" >$LOG/pgb_copy 2>&1 & PGB=$!
 sampler >$LOG/dead 2>&1 & SMP=$!
 step copy_under_writes chmig copy --workers $WORKERS --index-workers $WORKERS

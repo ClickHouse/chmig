@@ -41,6 +41,7 @@ from psycopg import errors, sql
 
 from .catalog import Table
 from .db import SCHEMA, qcols, server_version_num, stream_copy
+from .keycheck import KeyCorruption
 
 log = logging.getLogger("chmig")
 
@@ -134,14 +135,19 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
     read = sql.SQL("COPY (SELECT {} FROM ONLY {}{}) TO STDOUT").format(cols, c.part_ident, c.where())
     with psycopg.connect(src_url, autocommit=True, application_name="chmig-copy") as src, \
          psycopg.connect(dst_url, autocommit=True, application_name="chmig-copy") as dst:
-        dedup = c.table.fqn in _DEDUP_TABLES
+        dedup = c.table.fqn in _DEDUP_TABLES and not snapshot  # one snapshot: rows cannot move
         attempt = 0
         while True:
             try:
                 return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup)
-            except errors.UniqueViolation:
+            except errors.UniqueViolation as e:
                 if dedup:
                     raise
+                if snapshot:
+                    # One snapshot for the whole copy: a row cannot have moved, so
+                    # two source rows really share a key. Fail rather than drop one.
+                    raise KeyCorruption(f"{c.part}: two source rows share a primary key "
+                                        f"({str(e).splitlines()[0]}); run `chmig check-keys`") from e
                 # A row moved between chunks while the copy ran; redo this chunk
                 # with dedup. Rows of a table that is being updated keep moving,
                 # so its remaining chunks go straight to dedup too.
