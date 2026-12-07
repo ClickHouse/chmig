@@ -70,10 +70,19 @@ def preflight(src_url: str, dst_url: str, schemas: list[str] | None = None,
         lo = src.execute("SELECT count(*) FROM pg_largeobject_metadata").fetchone()[0]
         if lo:
             r.add("WARN", f"{lo} large objects exist; they are not migrated (copy with pg_dump --large-objects)")
-        inh = src.execute("""SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
-                             WHERE NOT c.relispartition AND c.relkind = 'r'""").fetchone()[0]
+        # Legacy (non-partition) inheritance: an UPDATE or DELETE on the parent
+        # also changes child rows, but capture logs those keys under the parent,
+        # and the applier reads ONLY the parent, so child rows would be deleted
+        # on the target. Block until handled.
+        inh = [r_[0] for r_ in src.execute("""
+            SELECT p.oid::regclass::text || ' <- ' || c.oid::regclass::text
+            FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent
+            WHERE NOT c.relispartition AND c.relkind = 'r' AND (p.oid = ANY(%s) OR c.oid = ANY(%s))
+            ORDER BY 1""", ([t.oid for t in tables], [t.oid for t in tables])).fetchall()]
         if inh:
-            r.add("WARN", f"{inh} legacy-inheritance child tables; each is migrated as its own table")
+            r.add("FAIL", f"{len(inh)} legacy-inheritance child tables ({', '.join(inh[:5])}"
+                  f"{', ...' if len(inh) > 5 else ''}): changes made through the parent would be lost. "
+                  "Not supported yet; exclude the parent and children (--exclude-table) and migrate them separately")
 
         src_ext = dict(src.execute("SELECT extname, extversion FROM pg_extension WHERE extname <> 'plpgsql'").fetchall())
         avail = {n: v for n, v in dst.execute("SELECT name, default_version FROM pg_available_extensions").fetchall()}

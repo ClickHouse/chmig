@@ -55,7 +55,7 @@ def defer_indexes(dst, tables: list[Table]) -> int:
     """Drop secondary indexes that do not back a constraint, recording their
     definitions so they can be rebuilt in bulk after the initial copy.
 
-    Primary keys, unique/exclusion constraints and their indexes stay, so the
+    Primary keys, unique indexes, constraints and their indexes stay, so the
     applier's key lookups remain indexed and uniqueness is still enforced.
     Child indexes of a partitioned index are skipped (dropping the parent
     index removes them, and rebuilding it recreates them).
@@ -69,6 +69,11 @@ def defer_indexes(dst, tables: list[Table]) -> int:
         JOIN pg_class tc ON tc.oid = i.indrelid
         JOIN pg_namespace tn ON tn.oid = tc.relnamespace
         WHERE NOT i.indisprimary
+          -- Unique indexes stay too. Chunks are read at different moments, so
+          -- a value that moved between two rows mid-copy can be copied twice;
+          -- with the index in place that chunk is deduplicated, and the queued
+          -- change fixes it. Rebuilding it after the copy would fail instead.
+          AND NOT i.indisunique
           AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid)
           AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid)
           AND tn.nspname || '.' || tc.relname = ANY(%s)

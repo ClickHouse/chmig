@@ -262,6 +262,96 @@ def test_copy_chunk_redone_with_dedup_on_duplicate_key(dbs):
     assert run(*common, "verify", "--checksum") == 1  # warnings only: sequences sync at cutover
 
 
+def _after_first_chunk(monkeypatch, part, fn):
+    """Run fn on the source right after the first chunk of `part` commits."""
+    import chmig.copy as cp
+    real, fired = cp._copy_once, []
+
+    def wrapped(*a, **kw):
+        out = real(*a, **kw)
+        if a[2].part == part and not fired:
+            fired.append(1)
+            fn()
+        return out
+    monkeypatch.setattr(cp, "_copy_once", wrapped)
+
+
+def _counts(url, q):
+    with psycopg.connect(url, autocommit=True) as c:
+        return c.execute(q).fetchall()
+
+
+def test_rewrite_during_copy_redoes_the_table(dbs, monkeypatch):
+    """VACUUM FULL between chunks moves rows into chunks already copied without
+    queueing them; the copy must notice and copy that table again."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE rw (id int PRIMARY KEY, pad text)")
+        c.execute("INSERT INTO rw SELECT g, repeat('x', 200) FROM generate_series(1, 2000) g")
+    assert run(*common, "setup") == 0
+
+    def rewrite():
+        with psycopg.connect(src, autocommit=True) as c:
+            c.execute("DELETE FROM rw WHERE id <= 1000")
+            c.execute("VACUUM FULL rw")
+    _after_first_chunk(monkeypatch, "public.rw", rewrite)
+    assert run(*common, "copy", "--workers", "1", "--chunk-mb", "0.02") == 0
+    assert run(*common, "sync", "--once") == 0
+    q = "SELECT count(*), sum(id) FROM rw"
+    assert _counts(dst, q) == _counts(src, q)
+
+
+def test_unique_value_moving_between_chunks(dbs, monkeypatch):
+    """A unique (non-constraint) value handed from a copied row to an uncopied
+    one must not fail the copy or the index."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE u (id int PRIMARY KEY, email text, pad text)")
+        c.execute("CREATE UNIQUE INDEX u_email ON u (email)")
+        c.execute("INSERT INTO u SELECT g, 'e' || g, repeat('x', 200) FROM generate_series(1, 2000) g")
+    assert run(*common, "setup") == 0
+
+    def hand_over():
+        with psycopg.connect(src, autocommit=True) as c, c.transaction():
+            c.execute("UPDATE u SET email = 'gone' WHERE id = 1")
+            c.execute("UPDATE u SET email = 'e1' WHERE id = 2000")
+    _after_first_chunk(monkeypatch, "public.u", hand_over)
+    assert run(*common, "copy", "--workers", "1", "--chunk-mb", "0.02") == 0
+    assert run(*common, "sync", "--once") == 0
+    q = "SELECT id, email FROM u WHERE id IN (1, 2000) ORDER BY 1"
+    assert _counts(dst, q) == _counts(src, q) == [(1, "gone"), (2000, "e1")]
+
+
+def test_preflight_blocks_legacy_inheritance(dbs):
+    src, dst, _ = dbs
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE inh_parent (id int PRIMARY KEY, v int)")
+        c.execute("CREATE TABLE inh_child (PRIMARY KEY (id)) INHERITS (inh_parent)")
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "preflight") == 2
+    assert run(*common, "--exclude-table", "public.inh_parent", "--exclude-table", "public.inh_child",
+               "preflight") == 0
+
+
+def test_freeze_refuses_when_a_group_role_still_grants_writes(dbs):
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+        a.execute("DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='app_writers') THEN "
+                  "CREATE ROLE app_writers NOLOGIN; END IF; END$$")
+        a.execute("GRANT app_writers TO heroku_other")
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("GRANT INSERT ON kv TO app_writers")
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 2
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM _chmig.revoked").fetchone()[0] == 0  # writes restored
+        c.execute("REVOKE INSERT ON kv FROM app_writers")
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 0
+
+
 def _applier(src, dst):
     from chmig.apply import Applier
     from chmig.catalog import discover

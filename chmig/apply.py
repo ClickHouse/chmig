@@ -50,6 +50,7 @@ class Applier:
         self.tables = tables
         self.by_oid = {t.oid: t for t in tables}
         self.batch = batch
+        self.base_batch = batch
         self.replica_role = replica_role
         self.applied_total = 0
         self.saturated = False
@@ -227,13 +228,14 @@ class Applier:
             try:
                 n = self.round()
                 backoff = interval
+                self.batch = self.base_batch  # a conflict's wider batch is only needed until it lands
             except psycopg.errors.UniqueViolation as e:
                 # A unique value moved between rows that landed in different
                 # rounds. It resolves once the other row's change is applied;
                 # widen the batch so both land together.
                 log.warning("unique conflict while applying (%s); retrying with a larger batch",
                             str(e).splitlines()[0])
-                self.batch *= 2
+                self.batch = min(self.batch * 2, self.base_batch * 64)
                 n = 0
             except psycopg.errors.SerializationFailure:
                 # Another applier consumed the same keys concurrently. Safe to

@@ -57,6 +57,8 @@ class Chunk:
     index: int
     count: int
     pages: int       # pages per chunk; 0 = whole relation in one chunk
+    part_oid: int = 0
+    filenode: int | None = None  # the heap's relfilenode when it was planned
 
     @property
     def unit(self) -> str:
@@ -72,21 +74,29 @@ class Chunk:
         return sql.SQL(" WHERE ") + lo + sql.SQL(" AND ") + hi
 
 
+class Rewritten(Exception):
+    """The heap was rewritten (VACUUM FULL, CLUSTER, a rewriting ALTER, TRUNCATE)
+    since its chunks were planned: rows may have moved into chunks already
+    copied, and nothing queued them. The whole heap must be copied again."""
+
+
 def ensure_tables(dst) -> None:
     dst.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.copy_plan (
         part text PRIMARY KEY, tbl text NOT NULL, chunks int NOT NULL, pages int NOT NULL)""")
+    dst.execute(f"ALTER TABLE {SCHEMA}.copy_plan ADD COLUMN IF NOT EXISTS filenode bigint")
     dst.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.copy_chunks (
         unit text PRIMARY KEY, tbl text NOT NULL, rows bigint, bytes bigint, dedup bool NOT NULL DEFAULT false,
         finished_at timestamptz NOT NULL DEFAULT now())""")
 
 
-def _heaps(src, t: Table) -> list[tuple[str, str, int]]:
-    """The heaps a table's rows live in, as (schema, name, size in pages): the
-    table itself, or each leaf partition of a partitioned table."""
+def _heaps(src, t: Table) -> list[tuple[str, str, int, int, int]]:
+    """The heaps a table's rows live in, as (schema, name, size in pages, oid,
+    relfilenode): the table itself, or each leaf partition of a partitioned table."""
     rels = ("SELECT p.relid FROM pg_partition_tree(%(o)s::oid) p JOIN pg_class c ON c.oid = p.relid "
             "WHERE p.isleaf AND c.relkind = 'r'") if t.kind == "p" else "SELECT %(o)s::oid"
-    return [(s, n, pages) for s, n, pages in src.execute(
-        f"SELECT n.nspname, c.relname, (pg_relation_size(c.oid) / current_setting('block_size')::int)::bigint "
+    return [tuple(r) for r in src.execute(
+        f"SELECT n.nspname, c.relname, (pg_relation_size(c.oid) / current_setting('block_size')::int)::bigint, "
+        f"c.oid::bigint, pg_relation_filenode(c.oid)::bigint "
         f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN ({rels}) ORDER BY 1, 2",
         {"o": t.oid}).fetchall()]
 
@@ -97,19 +107,23 @@ def plan(src, dst, tables: list[Table], chunk_mb: float) -> list[Chunk]:
     tid_range = server_version_num(src) >= 140000  # TID range scans; older servers would seq-scan per chunk
     block = int(src.execute("SELECT current_setting('block_size')").fetchone()[0])
     want_pages = max(1, int(chunk_mb * 1024 * 1024 // block))
-    planned = {p: (c, pg) for p, c, pg in dst.execute(f"SELECT part, chunks, pages FROM {SCHEMA}.copy_plan")}
+    planned = {p: (c, pg, fn) for p, c, pg, fn in
+               dst.execute(f"SELECT part, chunks, pages, filenode FROM {SCHEMA}.copy_plan")}
     out: list[tuple[int, Chunk]] = []
     for t in tables:
-        for s, n, pages in _heaps(src, t):
+        for s, n, pages, oid, filenode in _heaps(src, t):
             part = f"{s}.{n}"
             if part not in planned:
                 count = max(1, -(-pages // want_pages)) if tid_range else 1
-                planned[part] = (count, want_pages if count > 1 else 0)
-                dst.execute(f"INSERT INTO {SCHEMA}.copy_plan (part, tbl, chunks, pages) VALUES (%s, %s, %s, %s)",
-                            (part, t.fqn, *planned[part]))
-            count, per = planned[part]
+                planned[part] = (count, want_pages if count > 1 else 0, filenode)
+                dst.execute(f"INSERT INTO {SCHEMA}.copy_plan (part, tbl, chunks, pages, filenode) "
+                            "VALUES (%s, %s, %s, %s, %s)", (part, t.fqn, *planned[part]))
+            count, per, fn = planned[part]
+            if fn is None:  # planned by an older version: start checking from now
+                fn = filenode
+                dst.execute(f"UPDATE {SCHEMA}.copy_plan SET filenode = %s WHERE part = %s", (fn, part))
             for i in range(count):
-                out.append((pages, Chunk(t, part, sql.Identifier(s, n), i, count, per)))
+                out.append((pages, Chunk(t, part, sql.Identifier(s, n), i, count, per, oid, fn)))
     out.sort(key=lambda pc: (-pc[0], pc[1].part, pc[1].index))
     return [c for _, c in out]
 
@@ -153,6 +167,13 @@ def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) ->
     src.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     if snapshot:
         src.execute(sql.SQL("SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
+    # Hold off rewrites (VACUUM FULL, CLUSTER, rewriting ALTERs) while this chunk
+    # reads, and detect one that happened since planning: it moves rows into
+    # chunks already copied without queueing them. (From pg_triggerfish.)
+    src.execute(sql.SQL("LOCK TABLE ONLY {} IN ACCESS SHARE MODE").format(c.part_ident))
+    now = src.execute("SELECT pg_relation_filenode(%s::oid)::bigint", (c.part_oid,)).fetchone()[0]
+    if c.filenode is not None and now != c.filenode:
+        raise Rewritten(c.part)
     dst.execute("BEGIN")
     if replica_role:
         dst.execute("SET LOCAL session_replication_role = replica")
@@ -175,8 +196,35 @@ def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) ->
     return rows, moved, dedup
 
 
+MAX_PASSES = 4
+
+
 def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, replica_role: bool,
                  chunk_mb: float = DEFAULT_CHUNK_MB, snapshot: bool = False) -> list[str]:
+    """Copy every chunk. A heap rewritten mid-copy is cleared and copied again
+    in a further pass."""
+    for n in range(1, MAX_PASSES + 1):
+        failures, rewritten = _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapshot)
+        if not rewritten:
+            return failures
+        log.warning("rewritten during the copy (VACUUM FULL, CLUSTER, ALTER or TRUNCATE): %s; copying again",
+                    ", ".join(sorted(rewritten)))
+        with psycopg.connect(dst_url, autocommit=True) as dst:
+            for part, t in rewritten.items():
+                with dst.transaction():
+                    if replica_role:
+                        dst.execute("SET LOCAL session_replication_role = replica")
+                    s_, n_ = part.split(".", 1)
+                    dst.execute(sql.SQL("DELETE FROM ONLY {}").format(sql.Identifier(s_, n_)))
+                    dst.execute(f"DELETE FROM {SCHEMA}.copy_chunks WHERE left(unit, length(%s) + 1) = %s || '#'",
+                                (part, part))
+                    dst.execute(f"DELETE FROM {SCHEMA}.copy_plan WHERE part = %s", (part,))
+                    dst.execute(f"UPDATE {SCHEMA}.copy_progress SET status = 'copying' WHERE tbl = %s", (t,))
+    raise RuntimeError(f"tables kept being rewritten during the copy ({MAX_PASSES} passes); "
+                       "stop VACUUM FULL / CLUSTER / schema changes and re-run")
+
+
+def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapshot):
     with psycopg.connect(dst_url, autocommit=True) as dst, psycopg.connect(src_url, autocommit=True) as src:
         ensure_tables(dst)
         chunks = plan(src, dst, tables, chunk_mb)
@@ -200,6 +248,7 @@ def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, 
     if done:
         log.info("resuming copy: %d chunks already done, %d to go", len(done), len(todo))
     failures: set[str] = set()
+    rewritten: dict[str, str] = {}
     t0 = time.time()
     total = {"rows": 0, "bytes": 0, "n": 0, "dedup": 0}
     lock = threading.Lock()
@@ -225,6 +274,8 @@ def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, 
                         total["dedup"] += dedup
                     log.info("[%d/%d] %s chunk %d/%d: %s rows, %.1f MB", total["n"], len(todo), c.part,
                              c.index + 1, c.count, f"{rows:,}", moved / 1e6)
+                except Rewritten:
+                    rewritten[c.part] = c.table.fqn
                 except Exception as e:  # keep going; report at the end
                     failures.add(c.table.fqn)
                     log.error("copy of %s chunk %d failed: %s", c.part, c.index, e)
@@ -248,4 +299,4 @@ def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, 
     log.info("initial copy finished in %.0fs: %s rows, %.1f MB (%.1f MB/s), %d chunks deduplicated",
              secs, f"{total['rows']:,}", total["bytes"] / 1e6, total["bytes"] / 1e6 / max(secs, 1e-9),
              total["dedup"])
-    return sorted(failures)
+    return sorted(failures), rewritten

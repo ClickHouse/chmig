@@ -168,8 +168,11 @@ The FDE is right that triggers don't scale without limit. Specifically:
 ## Known limitations (v0.1)
 
 * There's no web dashboard yet. The interface is a CLI plus `status` JSON.
-* Large objects aren't migrated (preflight warns). Legacy-inheritance children
-  are migrated as separate tables.
+* Large objects aren't migrated (preflight warns).
+* Legacy (non-partition) table inheritance isn't supported, and preflight
+  blocks it. Changes made through the parent would lose the child rows.
+* Tables rewritten during the copy (VACUUM FULL, CLUSTER, rewriting ALTERs)
+  are detected by their relfilenode and copied again.
 * A TRUNCATE aimed directly at a partition of a partitioned table isn't
   captured. Statement triggers don't clone to partitions.
 * Tested against local PG16 only. It hasn't been run against real Heroku or
