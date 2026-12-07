@@ -86,26 +86,48 @@ def duplicate_keys(conn, t: Table, limit: int = 5) -> list[tuple]:
             k=qcols(t.key_cols), frm=t.from_clause, n=sql.Literal(limit))).fetchall()
 
 
-def index_vs_heap(conn, t: Table) -> tuple[int, int] | None:
-    """(rows in the heap, rows reached through the key index) in one snapshot; None if no index plan.
+# Per leaf heap: the unique index whose columns are exactly the key, preferring the primary key.
+KEY_INDEX = """
+SELECT p.relid, p.relid::regclass::text,
+       (SELECT quote_ident(ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+        WHERE i.indrelid = p.relid AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM unnest(i.indkey) k
+               JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k) = %(cols)s
+        ORDER BY i.indisprimary DESC LIMIT 1)
+FROM (SELECT %(t)s::regclass AS relid WHERE NOT EXISTS (SELECT 1 FROM pg_partition_tree(%(t)s::regclass))
+      UNION ALL SELECT relid FROM pg_partition_tree(%(t)s::regclass) WHERE isleaf) p
+"""
+
+
+def index_vs_heap(conn, t: Table) -> list[tuple[str, int, int | None]]:
+    """[(heap, rows in the heap, rows reached through its key index or None)], one snapshot.
 
     The amcheck-free way to find heap rows the key index does not point to
     (heapallindexed needs amcheck, which managed Postgres often withholds).
+    Each count through the index is accepted only if EXPLAIN shows that very
+    index; another btree with the same leading columns would prove nothing.
     """
-    by_index = sql.SQL("SELECT count(*) FROM (SELECT {k} FROM {frm} ORDER BY {k}) s").format(
-        k=qcols(t.key_cols), frm=t.from_clause)
+    out = []
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        for q in NO_INDEX_SCANS:
-            conn.execute(q)
-        heap = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(t.from_clause)).fetchone()[0]
-        for q in ("SET LOCAL enable_indexscan = on", "SET LOCAL enable_indexonlyscan = on",
-                  "SET LOCAL enable_seqscan = off", "SET LOCAL enable_sort = off"):
-            conn.execute(q)
-        plan = "\n".join(r[0] for r in conn.execute(sql.SQL("EXPLAIN ") + by_index).fetchall())
-        if "Seq Scan" in plan or "Index" not in plan:
-            return None
-        return heap, conn.execute(by_index).fetchone()[0]
+        heaps = conn.execute(KEY_INDEX, {"t": t.ident.as_string(conn), "cols": sorted(t.key_cols)}).fetchall()
+        for _, heap, idx in heaps:
+            rel = sql.SQL(heap)  # regclass text: already quoted
+            for q in NO_INDEX_SCANS + ("SET LOCAL enable_seqscan = on",):
+                conn.execute(q)
+            n_heap = conn.execute(sql.SQL("SELECT count(*) FROM ONLY {}").format(rel)).fetchone()[0]
+            n_idx = None
+            if idx:
+                by_index = sql.SQL("SELECT count(*) FROM (SELECT {k} FROM ONLY {r} ORDER BY {k}) s").format(
+                    k=qcols(t.key_cols), r=rel)
+                for q in ("SET LOCAL enable_indexscan = on", "SET LOCAL enable_indexonlyscan = on",
+                          "SET LOCAL enable_seqscan = off", "SET LOCAL enable_sort = off"):
+                    conn.execute(q)
+                plan = "\n".join(r[0] for r in conn.execute(sql.SQL("EXPLAIN ") + by_index).fetchall())
+                if f" using {idx} on " in plan and "Seq Scan" not in plan:  # EXPLAIN prints quote_ident names
+                    n_idx = conn.execute(by_index).fetchone()[0]
+            out.append((heap, n_heap, n_idx))
+    return out
 
 
 def check_keys(src_url: str, tables: list[Table], use_amcheck: bool = True) -> list[str]:
@@ -139,12 +161,13 @@ def check_keys(src_url: str, tables: list[Table], use_amcheck: bool = True) -> l
                         shown = ", ".join(f"{d[:-1]} x{d[-1]}" for d in dups)
                         problems.append(f"{t.fqn}: duplicate primary key values in the heap: {shown}")
                 if not checked:
-                    counts = index_vs_heap(src, t)
-                    if counts is None:
-                        log.warning("%s: no index plan for the key; rows the index misses cannot be checked", t.fqn)
-                    elif counts[0] != counts[1]:
-                        problems.append(f"{t.fqn}: the key index reaches {counts[1]:,} rows but the heap has "
-                                        f"{counts[0]:,} (index entries missing)")
+                    for heap, n_heap, n_idx in index_vs_heap(src, t):
+                        if n_idx is None:
+                            log.warning("%s: could not count through its key index; rows the index misses "
+                                        "are not checked there", heap)
+                        elif n_heap != n_idx:
+                            problems.append(f"{t.fqn}: the key index of {heap} reaches {n_idx:,} rows but the "
+                                            f"heap has {n_heap:,} (index entries missing)")
                 if len(problems) > mine:
                     log.error("CORRUPT  %s", t.fqn)
                 else:

@@ -85,8 +85,18 @@ def verify_exact(src_url: str, dst_url: str, tables: list[Table], timeout_s: int
             s.execute(q)
         d.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(timeout_s * 1000)))
         for t in tables:
-            a = s.execute(_hash_sql(t)).fetchone()
-            b = d.execute(_hash_sql(t)).fetchone()
+            # A timeout on one table must not discard the others' results:
+            # a savepoint keeps the snapshot usable for the next table.
+            s.execute("SAVEPOINT h")
+            try:
+                a = s.execute(_hash_sql(t)).fetchone()
+                s.execute("RELEASE SAVEPOINT h")
+                b = d.execute(_hash_sql(t)).fetchone()
+            except psycopg.errors.QueryCanceled:
+                if s.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+                    s.execute("ROLLBACK TO SAVEPOINT h")
+                out[t.fqn] = None
+                continue
             out[t.fqn] = (a[0], a[1], b[0], b[1])
 
     ap = Applier(src_url, dst_url, tables, replica_role=replica_role)
@@ -125,13 +135,12 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
             return 2
     if live and not missing:
         log.info("exact verify: applying the queue and hashing both sides at one snapshot")
-        try:
-            res = verify_exact(src_url, dst_url, tables, timeout_s, replica_role)
-        except psycopg.errors.QueryCanceled:
-            log.warning("TIMEOUT  hashing did not finish in %ss per table", timeout_s)
-            res, worst = {}, max(worst, 1)
+        res = verify_exact(src_url, dst_url, tables, timeout_s, replica_role)
         for t in tables:
-            if t.fqn not in res:
+            if res.get(t.fqn) is None:
+                # Not shown to match: that is a failure, not a warning.
+                log.error("TIMEOUT  %s hashing did not finish in %ss (raise --timeout); NOT verified", t.fqn, timeout_s)
+                worst = 2
                 continue
             a, ha, b, hb = res[t.fqn]
             if a != b:
@@ -151,8 +160,8 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
                 continue
             a, b = _count(src, t, timeout_s * 1000), _count(dst, t, timeout_s * 1000)
             if a is None or b is None:
-                log.warning("TIMEOUT  %s count did not finish in %ss", t.fqn, timeout_s)
-                worst = max(worst, 1)
+                log.error("TIMEOUT  %s count did not finish in %ss; NOT verified", t.fqn, timeout_s)
+                worst = 2
                 continue
             if a != b:
                 log.error("MISMATCH %s rows source=%s target=%s", t.fqn, a, b)
@@ -161,8 +170,8 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
             if checksum:
                 ca, cb = _checksum(src, t, timeout_s * 1000), _checksum(dst, t, timeout_s * 1000)
                 if ca is None or cb is None:
-                    log.warning("TIMEOUT  %s checksum did not finish", t.fqn)
-                    worst = max(worst, 1)
+                    log.error("TIMEOUT  %s checksum did not finish; NOT verified", t.fqn)
+                    worst = 2
                     continue
                 if ca != cb:
                     log.error("MISMATCH %s content checksum differs (%s rows each)", t.fqn, a)

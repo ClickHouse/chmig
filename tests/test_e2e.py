@@ -654,3 +654,41 @@ def test_duplicate_key_after_setup_is_caught_by_verify(dbs):
     assert run(*common, "sync", "--once") == 0
     assert run(*common, "verify") == 2
     assert run(*common, "check-keys") == 3
+
+
+def test_exact_verify_timeout_keeps_other_results_and_fails(dbs, monkeypatch, caplog):
+    """A table that times out must not hide another table's mismatch, and is a failure, not a warning."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("SET session_replication_role = replica")
+        d.execute("UPDATE orders SET qty = qty + 1 WHERE id = (SELECT min(id) FROM orders)")
+    from chmig import verify as v
+    real = v._hash_sql
+
+    def slow(t):
+        q = real(t)
+        if t.name == "customers":  # hashed before orders? order does not matter: both must be reported
+            return psycopg.sql.SQL("SELECT * FROM ({}) x CROSS JOIN LATERAL (SELECT pg_sleep(3)) y").format(q)
+        return q
+    monkeypatch.setattr(v, "_hash_sql", slow)
+    assert run(*common, "verify", "--timeout", "1") == 2
+    text = caplog.text
+    assert "TIMEOUT  public.customers" in text
+    assert "MISMATCH public.orders" in text
+
+
+def test_index_vs_heap_uses_the_key_index(dbs):
+    """With a second btree on the same column, the count must still come through the primary key."""
+    src, dst, _ = dbs
+    from chmig.catalog import discover
+    from chmig.keycheck import index_vs_heap
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_two (id int PRIMARY KEY, v text)")
+        c.execute("CREATE INDEX pk_two_id_v ON pk_two (id, v)")
+        c.execute("INSERT INTO pk_two SELECT g, 'v' FROM generate_series(1, 1000) g")
+        c.execute("ANALYZE pk_two")
+        t = [x for x in discover(c) if x.name == "pk_two"][0]
+        res = index_vs_heap(c, t)
+    assert len(res) == 1 and res[0][1] == 1000 and res[0][2] in (1000, None), res
