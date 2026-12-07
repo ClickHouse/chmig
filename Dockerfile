@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 WORKDIR /app
 COPY pyproject.toml ./
 COPY chmig ./chmig
+COPY bench ./bench
 RUN pip install --no-cache-dir .
 
 RUN useradd -m chmig
