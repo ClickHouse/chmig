@@ -1,27 +1,38 @@
-# chmig: Heroku Postgres → ClickHouse managed Postgres
+# chmig: migrate Postgres without WAL access
 
-chmig is a minimal-downtime migration tool for Heroku Postgres. Heroku's
-classic tiers expose neither WAL nor logical replication, so chmig captures
-changes with **triggers**, copies the data in parallel, resumable chunks without holding a long snapshot, and
-keeps the target in sync until a short, write-frozen cutover. Compared with
-Bucardo-based migration, it uses lighter statement-level capture and needs no
-local database. See [DESIGN.md](DESIGN.md) for how it differs, the overhead benchmarks, and the alternatives (Heroku
-Postgres Advanced supports native logical replication; use that when you can).
+chmig is a minimal-downtime migration tool for Postgres databases whose host
+gives you no replication role, no WAL and no logical replication. Heroku
+Postgres's classic tiers are the main case, and the one chmig is built and
+tested for. It should work on any Postgres source where the migrator owns the
+tables and can create triggers (14+ for chunked copy of large tables), but
+so far it has only been run against Heroku and local PG16. The target is any
+Postgres where it has a superuser, such as ClickHouse managed Postgres.
+
+chmig captures changes with **triggers**, copies the data in parallel,
+resumable chunks without holding a long snapshot, and keeps the target in
+sync until a short, write-frozen cutover. It merges chmig's capture, schema
+handling and Heroku deployment with the snapshot-free chunked copy, rewrite
+detection and TRUNCATE handling from Colton Shepard's pg_triggerfish
+prototype.
+
+[DESIGN.md](DESIGN.md) covers how it differs from Bucardo-based migration,
+overhead benchmarks, and alternatives. If the source supports native logical
+replication (Heroku Postgres Advanced does), use that instead.
 
 ## Where to run it
 
-Run chmig on a long-lived host close to the Heroku database, never on a
-laptop. Every change crosses the network twice, so the distance from Heroku
-is what limits sync speed.
+Run chmig on a long-lived host close to the source database, never on a
+laptop. Every change crosses the network twice, so the distance from the
+source is what limits sync speed.
 
-* **Recommended: as a temporary Heroku app.** It runs in the same region as
+* **Heroku sources: run it as a temporary Heroku app (recommended).** It runs in the same region as
   the database and needs no infrastructure. It also survives Heroku's daily
   dyno restart: the worker picks up from the recorded phase, finished copy
   tables are kept, and the change queue waits on Heroku. Delete the app after
   cutover.
-* **Very large databases (around 1 TB and up), or no Heroku app wanted:** use
-  a VM in the same AWS region as the Heroku database (for example EC2 in
-  us-east-1) and run `docker run -d ... chmig run` there.
+* **Other sources, very large databases (around 1 TB and up), or no Heroku
+  app wanted:** use a VM in the same region as the source (for example EC2
+  in us-east-1 for most Heroku databases) and run `docker run -d ... chmig run` there.
 
 ### Deploy as a Heroku app
 
@@ -29,7 +40,7 @@ is what limits sync speed.
 git clone https://github.com/ClickHouse/heroku-chpg-migrator && cd heroku-chpg-migrator
 heroku create my-chmig --stack container            # same region as the source database
 heroku config:set -a my-chmig \
-  HEROKU_URL="$(heroku config:get DATABASE_URL -a your-app)" \
+  SOURCE_URL="$(heroku config:get DATABASE_URL -a your-app)" \
   TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=require"
 git push heroku main                                  # builds the Dockerfile (pg_dump 18 included)
 heroku ps:resize worker=standard-2x -a my-chmig
@@ -65,13 +76,14 @@ Notes:
 ### Run anywhere else
 
 ```bash
-pip install .            # Python 3.10+, needs pg_dump/psql >= the Heroku server version
+pip install .            # Python 3.10+, needs pg_dump/psql >= the source server version
 # or
-docker build -t chmig . && docker run -d --restart unless-stopped -e HEROKU_URL -e TARGET_URL chmig chmig run
+docker build -t chmig . && docker run -d --restart unless-stopped -e SOURCE_URL -e TARGET_URL chmig chmig run
 ```
 
 ```bash
-export HEROKU_URL="$(heroku config:get DATABASE_URL -a your-app)"   # primary, not a follower
+export SOURCE_URL="postgresql://owner:...@<source-host>:5432/db"     # the primary, not a follower
+# on Heroku: export SOURCE_URL="$(heroku config:get DATABASE_URL -a your-app)"
 export TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=require"  # direct port, not PgBouncer
 ```
 
@@ -87,14 +99,17 @@ chmig status                # phase, copy progress, queue depth / size
 chmig verify --checksum     # any time; read-only
 
 # Cutover (put the app in maintenance mode first)
-chmig cutover --role <heroku_app_role> [--role <other credential> ...] --checksum
+chmig cutover --role <app_role> [--role <other credential> ...] --checksum
 #   REVOKE writes per table -> wait for older transactions -> final drain
-#   -> sync sequences -> verify. Then repoint DATABASE_URL at the target.
-chmig revert                # if needed: restores the exact original write grants on Heroku
-chmig cleanup --target-too  # drop triggers + _chmig from Heroku, and bookkeeping from target
+#   -> sync sequences -> verify. Then repoint the app at the target.
+#   --fence read-only instead makes the database read-only for new sessions and
+#   ends the app roles' sessions (needs the database owner). Use it where the
+#   app's write grants come from group roles or PUBLIC, which REVOKE can't reach.
+chmig revert                # if needed: restores writes on the source (exact original grants)
+chmig cleanup --target-too  # drop triggers + _chmig from the source, and bookkeeping from target
 ```
 
-**During the migration, don't run DDL on Heroku.** That means no migrations,
+**During the migration, don't run DDL on the source.** That means no migrations,
 no new tables and no new indexes. Tables created after `setup` are reported
 and *not* replicated.
 
@@ -112,7 +127,7 @@ and *not* replicated.
 | `run --auto-setup` / `CHMIG_AUTO_SETUP` | off | worker runs setup itself on first boot |
 | `CHMIG_COPY_WORKERS` / `CHMIG_INDEX_WORKERS` / `CHMIG_CHUNK_MB` / `CHMIG_CONSISTENT_SNAPSHOT` | 4 / 4 / 128 / off | worker equivalents of the copy flags |
 
-## What gets created on Heroku
+## What gets created on the source
 
 * The schema `_chmig`, holding one key-only delta table per migrated table,
   the trigger functions, and `truncates`/`revoked`/`tables` bookkeeping.

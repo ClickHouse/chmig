@@ -1,4 +1,4 @@
-"""chmig: migrate Heroku Postgres to ClickHouse managed Postgres with minimal downtime."""
+"""chmig: migrate a Postgres database without WAL access (e.g. Heroku Postgres) with minimal downtime."""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +15,7 @@ from . import capture, cutover as cut, logical, schema, target
 from .apply import Applier
 from .catalog import discover, schemas_of
 from .copy import initial_copy
-from .db import SCHEMA, server_version_num
+from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
 from .verify import verify
 
@@ -137,7 +137,7 @@ def cmd_run(args):
 
     Picks up from whatever phase the target's bookkeeping says, so a restart
     at any point continues the migration: unfinished copy chunks are redone,
-    finished ones are kept, and syncing resumes from the queue on Heroku.
+    finished ones are kept, and syncing resumes from the queue on the source.
     """
     auto_setup = args.auto_setup or os.environ.get("CHMIG_AUTO_SETUP", "").lower() in ("1", "true", "yes")
     waited = False
@@ -165,7 +165,7 @@ def cmd_run(args):
             with psycopg.connect(args.target, autocommit=True) as dst:
                 target.set_state(dst, "phase", "replicating")
         elif phase in ("replicating", "switched"):
-            # Keep syncing after cutover too: it is a no-op once Heroku is
+            # Keep syncing after cutover too: it is a no-op once the source is
             # frozen, and it keeps the target current if the cutover is reverted.
             args.once = False
             cmd_sync(args)
@@ -205,7 +205,7 @@ def cmd_cutover(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
         replica_role = bool(target.get_state(dst, "replica_role", True))
-    cut.cutover(args.source, args.target, tables, args.role, replica_role, args.wait_timeout)
+    cut.cutover(args.source, args.target, tables, args.role, replica_role, args.wait_timeout, fence=args.fence)
     with psycopg.connect(args.target, autocommit=True) as dst:
         target.set_state(dst, "phase", "switched")
     if not args.no_verify:
@@ -215,9 +215,11 @@ def cmd_cutover(args):
 
 def cmd_revert(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
-        cut.unfreeze_writes(src)
+        if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0]:
+            cut.unfreeze_writes(src)
+        cut.unfence_read_only(src)
         target.set_state(dst, "phase", "replicating")
-    log.info("writes restored on Heroku. Restart `chmig sync` to keep the target current.")
+    log.info("writes restored on the source. Restart `chmig sync` to keep the target current.")
     return 0
 
 
@@ -232,7 +234,7 @@ def cmd_cleanup(args):
         left = src.execute(f"SELECT count(*) FROM {SCHEMA}.revoked").fetchone()[0] \
             if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0] else 0
         if left and not args.keep_frozen:
-            log.info("Heroku writes are still frozen; cleanup keeps them frozen (use `chmig revert` first to undo)")
+            log.info("source writes are still frozen; cleanup keeps them frozen (use `chmig revert` first to undo)")
         capture.remove(src)
     if args.target_too:
         with psycopg.connect(args.target, autocommit=True) as dst:
@@ -262,9 +264,10 @@ def cmd_logical(args):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="chmig", description=__doc__)
-    p.add_argument("--source", default=os.environ.get("HEROKU_URL"), help="Heroku Postgres URL (env HEROKU_URL)")
+    p.add_argument("--source", default=os.environ.get("SOURCE_URL") or os.environ.get("HEROKU_URL"),
+                   help="source Postgres URL, the primary (env SOURCE_URL; HEROKU_URL also works)")
     p.add_argument("--target", default=os.environ.get("TARGET_URL"),
-                   help="ClickHouse managed Postgres URL, direct port not the pooler (env TARGET_URL)")
+                   help="target Postgres URL, direct port not a pooler (env TARGET_URL)")
     p.add_argument("--schema", action="append", help="limit to this schema (repeatable; default: all app schemas)")
     p.add_argument("--exclude-table", action="append", help="schema.table to leave out (repeatable)")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -311,21 +314,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
 
-    c = sub.add_parser("cutover", help="freeze Heroku writes, final drain, sync sequences, verify")
+    c = sub.add_parser("cutover", help="freeze source writes, final drain, sync sequences, verify")
     c.add_argument("--role", action="append", help="app role(s) to freeze (default: the source URL's user)")
     c.add_argument("--wait-timeout", type=float, default=120)
     c.add_argument("--checksum", action="store_true")
     c.add_argument("--no-verify", action="store_true")
+    c.add_argument("--fence", choices=["revoke", "read-only"], default="revoke",
+                   help="revoke: per-table REVOKE from the app roles, restored exactly by revert (default). "
+                        "read-only: make the database read-only for new sessions and end the app roles' "
+                        "sessions; for sources where the app's grants come from roles you can't revoke "
+                        "(needs the database owner)")
     c.set_defaults(fn=cmd_cutover)
 
-    sub.add_parser("revert", help="restore Heroku write privileges after a cutover").set_defaults(fn=cmd_revert)
+    sub.add_parser("revert", help="restore source writes after a cutover").set_defaults(fn=cmd_revert)
 
     v = sub.add_parser("verify", help="compare row counts (and optionally checksums)")
     v.add_argument("--checksum", action="store_true")
     v.add_argument("--timeout", type=int, default=300)
     v.set_defaults(fn=cmd_verify)
 
-    c = sub.add_parser("cleanup", help="remove triggers and bookkeeping from Heroku")
+    c = sub.add_parser("cleanup", help="remove triggers and bookkeeping from the source")
     c.add_argument("--target-too", action="store_true", help="also drop the _chmig schema on the target")
     c.add_argument("--keep-frozen", action="store_true")
     c.set_defaults(fn=cmd_cleanup)
@@ -372,8 +380,9 @@ def main(argv=None) -> int:
             # instead. Everything they do is safe to interrupt and re-run.
             signal.signal(signal.SIGTERM, _exit_on_sigterm)
     if not args.source or not args.target:
-        log.error("--source/HEROKU_URL and --target/TARGET_URL are required")
+        log.error("--source/SOURCE_URL and --target/TARGET_URL are required")
         return 2
+    args.source = writable(args.source)
     try:
         return args.fn(args) or 0
     except Exception as e:
