@@ -9,27 +9,28 @@ replication, PeerDB / Debezium, pgcopydb `--follow`) all need one of those, so
 they're out. What a normal Heroku credential *can* do is own tables, create
 schemas, and create triggers.
 
-## What a trigger-based Heroku migrator does
+## The conventional approach: Bucardo
 
-an earlier trigger-based Heroku migrator
-is a container (a Heroku app, or EC2 for big databases) that runs a local
-Postgres plus **Bucardo** and a Ruby/WEBrick dashboard:
+The common way to do this today is [Bucardo](https://bucardo.org/Bucardo/),
+an open-source trigger-based replication tool. It's usually packaged as a
+container that runs a local Postgres for Bucardo's own state:
 
 1. `pg_dump --schema-only | psql` to the target. Secondary indexes on the target
-   are dropped and recorded, then rebuilt in parallel after the copy.
+   are often dropped and rebuilt in parallel after the copy.
 2. Bucardo installs **row-level** AFTER triggers on every source table. They
    write each changed key into `bucardo.delta_*` tables on Heroku.
 3. Bucardo's `onetimecopy` does the initial copy. Its daemon then repeatedly
    reads the delta tables, re-reads the current rows and pushes them to the
    target.
 4. Cutover is a `REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA …`
-   on the Heroku role. They wait for the queue to drain, verify, and repoint the
-   app. "Revert" is the matching `GRANT`.
+   on the Heroku role. Then you wait for the queue to drain, verify, and repoint
+   the app. "Revert" is the matching `GRANT`.
 5. Cleanup drops the triggers and the `bucardo` schema.
 
-Most of the repo is hard-won edge cases: extension-owned tables, pg_partman,
-generated columns, `ON ONLY` indexes, the 24 h dyno restart, and a phase
-watcher so a finished copy doesn't sit idle.
+Known edge cases with this approach on Heroku include extension-owned tables,
+pg_partman, generated columns, `ON ONLY` partitioned indexes, Heroku's 24-hour
+dyno restart, and the copy-to-replication transition stalling when nothing
+drives it.
 
 ## What chmig keeps
 
@@ -43,11 +44,11 @@ watcher so a finished copy doesn't sit idle.
 
 ## What chmig changes, and why
 
-| | heroku-migrator (Bucardo) | chmig |
+| | Bucardo-based | chmig |
 |---|---|---|
-| Runtime | Local Postgres + Perl daemon + Ruby server inside a dyno | One Python process with no local database. State lives in `_chmig` on the source and target |
+| Runtime | Local Postgres + Bucardo's Perl daemon, usually in a dyno or container | One Python process with no local database. State lives in `_chmig` on the source and target |
 | Capture on plain tables | Row-level plpgsql trigger: one call per row | **Statement-level** triggers with transition tables: one call per statement, one set-based INSERT. A key change is caught by a row trigger whose `WHEN` runs in C |
-| Capture on partitioned tables | Leaf partitions enrolled at setup. **Partitions created later are silently not replicated** (their pg_partman caveat) | Row trigger on the **parent**. Postgres clones it onto existing and future partitions, so writes straight into a leaf are captured too |
+| Capture on partitioned tables | Leaf partitions enrolled at setup. **Partitions created later are silently not replicated** (a known pg_partman caveat) | Row trigger on the **parent**. Postgres clones it onto existing and future partitions, so writes straight into a leaf are captured too |
 | TRUNCATE | Not captured | Captured and replayed |
 | Initial copy | Bucardo `onetimecopy`. A restart re-copies from scratch | Parallel COPY streams sharing one `pg_export_snapshot()`. **Resumable per table**: finished tables are kept after a crash or restart |
 | Apply | Bucardo KID | One REPEATABLE READ snapshot per round on the source, one transaction on the target with `session_replication_role = replica`. Consumes the queue with `DELETE … RETURNING`, so in-flight transactions can't be skipped |
@@ -59,7 +60,7 @@ The target matters here: ClickHouse managed Postgres gives the customer a
 **superuser**. So we can set `session_replication_role = replica` while
 applying, which turns off FK checks and target-side triggers. Batches can then
 land in any order without FK errors, and we don't need to drop and re-add
-foreign keys. Other tools have to work harder around this.
+foreign keys, as a target without superuser would force.
 
 ## Measured trigger overhead (the FDE's concern)
 

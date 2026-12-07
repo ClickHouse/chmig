@@ -9,8 +9,9 @@ from .db import SCHEMA
 
 # Relations the migrator never touches: system schemas, our own bookkeeping,
 # schemas an extension was installed into (other than public), and tables
-# owned by an extension (e.g. PostGIS spatial_ref_sys). Mirrors the scope
-# rules earlier migrators settled on after field experience.
+# owned by an extension (e.g. PostGIS spatial_ref_sys). Replicating any of
+# those either fails (no key, no TRIGGER privilege) or clobbers the target's
+# own extension state.
 SCOPE_SQL = f"""
 SELECT c.oid::bigint, n.nspname, c.relname, c.relkind
 FROM pg_class c
