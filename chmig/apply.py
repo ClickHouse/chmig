@@ -28,6 +28,9 @@ from .db import SCHEMA, qcols, stream_copy
 
 log = logging.getLogger("chmig")
 
+# Advisory lock key that serializes apply rounds across chmig processes.
+APPLY_LOCK = 0x63686D6967  # "chmig"
+
 
 def _key_eq(t: Table, a: str, b: str) -> sql.Composable:
     return sql.SQL(" AND ").join(
@@ -111,7 +114,24 @@ class Applier:
         return n
 
     def round(self) -> int:
-        """Apply one round across all tables. Returns keys applied."""
+        """Apply one round across all tables. Returns keys applied.
+
+        Rounds are serialized across processes with a session advisory lock on
+        the source, so a one-off `chmig cutover` (e.g. `heroku run`) can drain
+        safely while the long-running worker keeps syncing. The lock is taken
+        outside the round's REPEATABLE READ transaction so the snapshot is
+        fresh once we hold it.
+        """
+        self.src.execute("SELECT pg_advisory_lock(%s)", (APPLY_LOCK,))
+        try:
+            return self._round()
+        finally:
+            try:
+                self.src.execute("SELECT pg_advisory_unlock(%s)", (APPLY_LOCK,))
+            except psycopg.Error:
+                pass  # connection gone; the server released the lock with it
+
+    def _round(self) -> int:
         s, d = self.src, self.dst
         self.saturated = False
         s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -188,6 +208,10 @@ class Applier:
                 log.warning("unique conflict while applying (%s); retrying with a larger batch",
                             str(e).splitlines()[0])
                 self.batch *= 2
+                n = 0
+            except psycopg.errors.SerializationFailure:
+                # Another applier consumed the same keys concurrently. Safe to
+                # retry: applying is state-based and idempotent.
                 n = 0
             except psycopg.OperationalError as e:
                 log.warning("connection problem (%s); reconnecting in %.0fs", e, backoff)

@@ -95,6 +95,9 @@ def rebuild_indexes(dst_url: str, workers: int = 4, maintenance_work_mem: str = 
         # pg_get_indexdef emits "ON ONLY parent" for partitioned indexes;
         # replayed verbatim that creates an invalid, childless index.
         stmt = re.sub(r"\bON ONLY\b", "ON", idef, count=1)
+        # IF NOT EXISTS: a build that finished just before a restart (dyno
+        # cycling, crash) is not redone or reported as a failure.
+        stmt = re.sub(r"^CREATE (UNIQUE )?INDEX ", r"CREATE \1INDEX IF NOT EXISTS ", stmt, count=1)
         with psycopg.connect(dst_url, autocommit=True, application_name="chmig-index") as c:
             c.execute(sql.SQL("SET maintenance_work_mem = {}").format(sql.Literal(maintenance_work_mem)))
             try:

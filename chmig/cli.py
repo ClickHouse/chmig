@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 
 import psycopg
 
@@ -19,6 +20,9 @@ from .preflight import preflight
 from .verify import verify
 
 log = logging.getLogger("chmig")
+
+# Set by SIGTERM (Heroku sends it before every dyno restart) or by tests.
+STOP = threading.Event()
 
 
 def _tables(args, src):
@@ -39,17 +43,24 @@ def cmd_preflight(args):
 
 
 def cmd_setup(args):
+    """Idempotent: safe to re-run after an interruption (e.g. a dyno restart)."""
     if not args.force and preflight(args.source, args.target, args.schema, args.exclude_table).failed:
         log.error("preflight failed; fix the FAIL items or pass --force")
         return 2
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = discover(src, args.schema, args.exclude_table)
-        if not args.skip_schema:
+        skip_schema = args.skip_schema or bool(target.get_state(dst, "schema_copied"))
+        if skip_schema:
+            log.info("schema already on target; skipping schema copy")
+        else:
+            # --single-transaction: either the whole schema lands or none of it.
             schema.copy_schema(args.source, args.target, server_version_num(dst), args.schema,
                                save_to=args.save_schema)
         target.ensure(dst)
-        if not args.no_defer_indexes and not args.skip_schema:
+        target.set_state(dst, "schema_copied", True)
+        if not args.no_defer_indexes and not args.skip_schema and not target.get_state(dst, "indexes_deferred"):
             target.defer_indexes(dst, tables)
+            target.set_state(dst, "indexes_deferred", True)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
     capture.install(args.source, tables, lock_timeout=args.lock_timeout)
     with psycopg.connect(args.target, autocommit=True) as dst:
@@ -97,15 +108,62 @@ def cmd_sync(args):
             n = ap.drain()
             log.info("applied %s changes; queue empty", f"{n:,}")
         else:
-            stopping = {"v": False}
-            signal.signal(signal.SIGTERM, lambda *_: stopping.__setitem__("v", True))
             log.info("applying changes continuously (Ctrl-C to stop; the queue keeps filling safely)")
             try:
-                ap.run_forever(interval=args.interval, stop=lambda: stopping["v"])
+                ap.run_forever(interval=args.interval, stop=STOP.is_set)
             except KeyboardInterrupt:
                 pass
     finally:
         ap.close()
+    return 0
+
+
+def _phase(args):
+    with psycopg.connect(args.target, autocommit=True) as dst:
+        return target.get_state(dst, "phase")
+
+
+def cmd_run(args):
+    """Long-running worker (Heroku `worker` dyno, systemd, docker run -d).
+
+    Picks up from whatever phase the target's bookkeeping says, so a restart
+    at any point continues the migration: unfinished copy tables are redone,
+    finished ones are kept, and syncing resumes from the queue on Heroku.
+    """
+    auto_setup = args.auto_setup or os.environ.get("CHMIG_AUTO_SETUP", "").lower() in ("1", "true", "yes")
+    waited = False
+    while not STOP.is_set():
+        phase = _phase(args)
+        if phase is None:
+            if not auto_setup:
+                if not waited:
+                    log.info("not set up yet: run `chmig preflight` then `chmig setup` "
+                             "(e.g. `heroku run chmig setup`), or set CHMIG_AUTO_SETUP=true")
+                    waited = True
+                STOP.wait(15)
+                continue
+            if cmd_setup(args) != 0:
+                log.error("setup failed; retrying in 60s (fix the reported problem meanwhile)")
+                STOP.wait(60)
+        elif phase in ("ready_to_copy", "copying"):
+            if cmd_copy(args) == 2:
+                log.error("copy incomplete; retrying failed tables in 60s")
+                STOP.wait(60)
+        elif phase == "rebuilding_indexes":
+            if cmd_rebuild_indexes(args) != 0:
+                log.error("some indexes failed to rebuild; continuing to sync. "
+                          "Fix them and run `chmig rebuild-indexes`.")
+            with psycopg.connect(args.target, autocommit=True) as dst:
+                target.set_state(dst, "phase", "replicating")
+        elif phase in ("replicating", "switched"):
+            # Keep syncing after cutover too: it is a no-op once Heroku is
+            # frozen, and it keeps the target current if the cutover is reverted.
+            args.once = False
+            cmd_sync(args)
+        else:
+            log.info("phase %s: nothing for the worker to do", phase)
+            STOP.wait(60)
+    log.info("worker stopping")
     return 0
 
 
@@ -227,6 +285,18 @@ def build_parser() -> argparse.ArgumentParser:
     y.add_argument("--once", action="store_true", help="drain the queue and exit")
     y.set_defaults(fn=cmd_sync)
 
+    r = sub.add_parser("run", help="long-running worker: resumes setup/copy/sync from the current phase")
+    r.add_argument("--auto-setup", action="store_true",
+                   help="run setup automatically if not set up (env CHMIG_AUTO_SETUP=true)")
+    r.add_argument("--lock-timeout", default="3s")
+    r.add_argument("--force", action="store_true")
+    r.add_argument("--workers", type=int, default=int(os.environ.get("CHMIG_COPY_WORKERS", "4")))
+    r.add_argument("--index-workers", type=int, default=int(os.environ.get("CHMIG_INDEX_WORKERS", "4")))
+    r.add_argument("--maintenance-work-mem", default=os.environ.get("CHMIG_MAINTENANCE_WORK_MEM", "1GB"))
+    r.add_argument("--batch", type=int, default=20000)
+    r.add_argument("--interval", type=float, default=1.0)
+    r.set_defaults(fn=cmd_run, skip_schema=False, no_defer_indexes=False, save_schema=None, once=False)
+
     sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
 
     c = sub.add_parser("cutover", help="freeze Heroku writes, final drain, sync sequences, verify")
@@ -261,6 +331,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     if not args.source or not args.target:
         log.error("--source/HEROKU_URL and --target/TARGET_URL are required")
         return 2

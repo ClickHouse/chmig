@@ -9,17 +9,65 @@ but rebuilt around lighter statement-level capture. See [DESIGN.md](DESIGN.md)
 for how it differs, the overhead benchmarks, and the alternatives (Heroku
 Postgres Advanced supports native logical replication; use that when you can).
 
-## Install
+## Where to run it
+
+Run chmig on a long-lived host close to the Heroku database, never on a
+laptop. Every change crosses the network twice, so the distance from Heroku
+is what limits sync speed.
+
+* **Recommended: as a temporary Heroku app.** It runs in the same region as
+  the database and needs no infrastructure. It also survives Heroku's daily
+  dyno restart: the worker picks up from the recorded phase, finished copy
+  tables are kept, and the change queue waits on Heroku. Delete the app after
+  cutover.
+* **Very large databases (around 1 TB and up), or no Heroku app wanted:** use
+  a VM in the same AWS region as the Heroku database (for example EC2 in
+  us-east-1) and run `docker run -d ... chmig run` there.
+
+### Deploy as a Heroku app
+
+```bash
+git clone https://github.com/ClickHouse/heroku-chpg-migrator && cd heroku-chpg-migrator
+heroku create my-chmig --stack container            # same region as the source database
+heroku config:set -a my-chmig \
+  HEROKU_URL="$(heroku config:get DATABASE_URL -a your-app)" \
+  TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=require"
+git push heroku main                                  # builds the Dockerfile (pg_dump 18 included)
+heroku ps:resize worker=standard-2x -a my-chmig
+
+heroku run -a my-chmig chmig preflight                # read-only; fix FAIL items first
+heroku run -a my-chmig chmig setup                    # schema, triggers (or set CHMIG_AUTO_SETUP=true)
+heroku ps:scale worker=1 -a my-chmig                  # copy, index rebuild, then continuous sync
+heroku logs --tail -a my-chmig
+heroku run -a my-chmig chmig status
+```
+
+When `status` shows the queue near empty, put the app in maintenance mode, then:
+
+```bash
+heroku run -a my-chmig chmig cutover --checksum       # safe to run while the worker is up
+# point the app's DATABASE_URL at the target, test, then:
+heroku ps:scale worker=0 -a my-chmig
+heroku run -a my-chmig chmig cleanup --target-too
+heroku apps:destroy my-chmig
+```
+
+There's also an `app.json`, so a "Deploy to Heroku" button works once the repo is
+public (`https://www.heroku.com/deploy?template=<repo-url>`).
+
+Notes:
+* Heroku dynos have no fixed outbound IP. If the ClickHouse Postgres service uses an IP
+  allowlist, open it for the migration window or run on a VM with a fixed IP.
+* A standard-2x dyno is enough for most databases. chmig streams data and keeps
+  nothing locally, so dyno memory doesn't grow with database size.
+
+### Run anywhere else
 
 ```bash
 pip install .            # Python 3.10+, needs pg_dump/psql >= the Heroku server version
 # or
-docker build -t chmig . && docker run --rm -e HEROKU_URL -e TARGET_URL chmig preflight
+docker build -t chmig . && docker run -d --restart unless-stopped -e HEROKU_URL -e TARGET_URL chmig chmig run
 ```
-
-Run it on a long-lived host close to both databases, such as an EC2 instance
-in the same AWS region. A Heroku dyno isn't needed. The copy is resumable per
-table, so a restart only redoes tables that hadn't finished.
 
 ```bash
 export HEROKU_URL="$(heroku config:get DATABASE_URL -a your-app)"   # primary, not a follower
@@ -33,6 +81,7 @@ chmig preflight             # read-only; FAIL items must be fixed first
 chmig setup                 # schema copy, defer secondary indexes, install capture triggers
 chmig copy --workers 4      # snapshot copy (parallel, resumable), then parallel index rebuild
 chmig sync                  # leave running; applies queued changes continuously
+chmig run                   # or: one long-running worker that does copy + sync and resumes after restarts
 chmig status                # phase, copy progress, queue depth / size
 chmig verify --checksum     # any time; read-only
 
@@ -57,6 +106,8 @@ and *not* replicated.
 | `setup --no-defer-indexes` | off | keep indexes during the copy (slower copy) |
 | `setup --lock-timeout` | 3s | per-table trigger install, retried with backoff |
 | `sync --batch` | 20000 | max keys per table per round |
+| `run --auto-setup` / `CHMIG_AUTO_SETUP` | off | worker runs setup itself on first boot |
+| `CHMIG_COPY_WORKERS` / `CHMIG_INDEX_WORKERS` | 4 / 4 | worker equivalents of the copy flags |
 
 ## What gets created on Heroku
 

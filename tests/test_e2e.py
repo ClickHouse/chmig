@@ -235,3 +235,72 @@ def test_resume_copy_after_partial_failure(dbs):
     assert run(*common, "sync", "--once") == 0
     # 1 = only warnings (sequences are synced at cutover, not before)
     assert run(*common, "verify", "--checksum") == 1
+
+
+def _wait(pred, timeout=60, step=0.3):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return False
+
+
+def test_worker_survives_restart_and_concurrent_cutover(dbs):
+    """`chmig run` as a Heroku worker: auto-setup, copy, sync, a restart in the
+    middle, and a one-off `cutover` racing the live worker for the queue."""
+    import chmig.cli as cli
+
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+
+    def phase():
+        try:
+            with psycopg.connect(dst, autocommit=True) as d:
+                r = d.execute("SELECT v #>> '{}' FROM _chmig.state WHERE k = 'phase'").fetchone()
+                return r[0] if r else None
+        except psycopg.errors.UndefinedTable:
+            return None
+
+    def start_worker():
+        cli.STOP.clear()
+        t = threading.Thread(target=run, args=(*common, "run", "--auto-setup", "--workers", "2"), daemon=True)
+        t.start()
+        return t
+
+    w = start_worker()
+    assert _wait(lambda: phase() == "replicating", 90), phase()
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE orders SET qty = qty + 1 WHERE id <= 500")
+        c.execute("DELETE FROM kv WHERE k LIKE 'k1%'")
+
+    def queue_empty():
+        with psycopg.connect(src, autocommit=True) as c:
+            return all(c.execute(f"SELECT NOT EXISTS (SELECT 1 FROM _chmig.{d})").fetchone()[0]
+                       for (d,) in c.execute("SELECT 'd_' || relid FROM _chmig.tables").fetchall())
+
+    assert _wait(queue_empty, 60)
+
+    # Dyno restart: stop the worker, write while it is down, start it again.
+    cli.STOP.set()
+    w.join(30)
+    assert not w.is_alive()
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch SELECT g, g FROM generate_series(5001, 5100) g")
+    w = start_worker()
+    assert _wait(queue_empty, 60)
+
+    # A setup re-run after the fact must be a no-op, not a schema-copy failure.
+    assert run(*common, "setup") == 0
+
+    # Keep writing while a one-off cutover runs next to the live worker.
+    writer = Writer(src, src)
+    writer.start()
+    time.sleep(2)
+    writer.stop.set()
+    writer.join()
+    assert writer.error is None, writer.error
+    assert run(*common, "cutover", "--checksum") == 0
+    cli.STOP.set()
+    w.join(30)
+    assert run(*common, "cleanup", "--target-too") == 0
