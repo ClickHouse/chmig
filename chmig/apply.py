@@ -228,14 +228,15 @@ class Applier:
             try:
                 n = self.round()
                 backoff = interval
-                self.batch = self.base_batch  # a conflict's wider batch is only needed until it lands
+                if n and not self.blocked:
+                    self.batch = self.base_batch  # the conflict landed; back to the normal batch
             except psycopg.errors.UniqueViolation as e:
                 # A unique value moved between rows that landed in different
                 # rounds. It resolves once the other row's change is applied;
                 # widen the batch so both land together.
                 log.warning("unique conflict while applying (%s); retrying with a larger batch",
                             str(e).splitlines()[0])
-                self.batch = min(self.batch * 2, self.base_batch * 64)
+                self.batch *= 2  # until both rows' keys fall in one round; reset once a round lands
                 n = 0
             except psycopg.errors.SerializationFailure:
                 # Another applier consumed the same keys concurrently. Safe to
