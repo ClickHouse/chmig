@@ -2,7 +2,7 @@
 
 chmig is a minimal-downtime migration tool for Heroku Postgres. Heroku's
 classic tiers expose neither WAL nor logical replication, so chmig captures
-changes with **triggers**, copies the data from a consistent snapshot, and
+changes with **triggers**, copies the data in parallel, resumable chunks without holding a long snapshot, and
 keeps the target in sync until a short, write-frozen cutover. Compared with
 Bucardo-based migration, it uses lighter statement-level capture and needs no
 local database. See [DESIGN.md](DESIGN.md) for how it differs, the overhead benchmarks, and the alternatives (Heroku
@@ -80,7 +80,7 @@ export TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=requir
 ```bash
 chmig preflight             # read-only; FAIL items must be fixed first
 chmig setup                 # schema copy, defer secondary indexes, install capture triggers
-chmig copy --workers 4      # snapshot copy (parallel, resumable), then parallel index rebuild
+chmig copy --workers 4      # chunked copy (parallel, resumable), then parallel index rebuild
 chmig sync                  # leave running; applies queued changes continuously
 chmig run                   # or: one long-running worker that does copy + sync and resumes after restarts
 chmig status                # phase, copy progress, queue depth / size
@@ -102,13 +102,15 @@ and *not* replicated.
 |---|---|---|
 | `--schema` | all app schemas | repeatable |
 | `--exclude-table schema.table` | none | repeatable |
-| `copy --workers` | 4 | parallel table streams sharing one snapshot |
+| `copy --workers` | 4 | parallel chunk streams |
+| `copy --chunk-mb` | 128 | heap per chunk; large tables are split across workers |
+| `copy --consistent-snapshot` | off | read every chunk from one exported snapshot. Only for small databases: it stops vacuum on the source for the whole copy |
 | `copy --index-workers / --maintenance-work-mem` | 4 / 1GB | deferred index rebuild |
 | `setup --no-defer-indexes` | off | keep indexes during the copy (slower copy) |
 | `setup --lock-timeout` | 3s | per-table trigger install, retried with backoff |
 | `sync --batch` | 20000 | max keys per table per round |
 | `run --auto-setup` / `CHMIG_AUTO_SETUP` | off | worker runs setup itself on first boot |
-| `CHMIG_COPY_WORKERS` / `CHMIG_INDEX_WORKERS` | 4 / 4 | worker equivalents of the copy flags |
+| `CHMIG_COPY_WORKERS` / `CHMIG_INDEX_WORKERS` / `CHMIG_CHUNK_MB` / `CHMIG_CONSISTENT_SNAPSHOT` | 4 / 4 / 128 / off | worker equivalents of the copy flags |
 
 ## What gets created on Heroku
 

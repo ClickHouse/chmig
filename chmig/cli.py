@@ -81,7 +81,9 @@ def cmd_copy(args):
         tables = _tables(args, src)
         replica_role = bool(target.get_state(dst, "replica_role", True))
         target.set_state(dst, "phase", "copying")
-    failed = initial_copy(args.source, args.target, tables, args.workers, replica_role)
+    failed = initial_copy(args.source, args.target, tables, args.workers, replica_role,
+                          chunk_mb=getattr(args, "chunk_mb", 128),
+                          snapshot=getattr(args, "consistent_snapshot", False))
     if failed:
         log.error("%d tables failed to copy: %s. Re-run `chmig copy` to retry just those.", len(failed),
                   ", ".join(failed))
@@ -134,7 +136,7 @@ def cmd_run(args):
     """Long-running worker (Heroku `worker` dyno, systemd, docker run -d).
 
     Picks up from whatever phase the target's bookkeeping says, so a restart
-    at any point continues the migration: unfinished copy tables are redone,
+    at any point continues the migration: unfinished copy chunks are redone,
     finished ones are kept, and syncing resumes from the queue on Heroku.
     """
     auto_setup = args.auto_setup or os.environ.get("CHMIG_AUTO_SETUP", "").lower() in ("1", "true", "yes")
@@ -284,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
         c.add_argument("--workers", type=int, default=4)
         c.add_argument("--index-workers", type=int, default=4)
         c.add_argument("--maintenance-work-mem", default="1GB")
+        if name == "copy":
+            _copy_args(c, {})
         c.set_defaults(fn=fn)
 
     y = sub.add_parser("sync", help="apply queued changes continuously")
@@ -300,6 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--workers", type=int, default=int(os.environ.get("CHMIG_COPY_WORKERS", "4")))
     r.add_argument("--index-workers", type=int, default=int(os.environ.get("CHMIG_INDEX_WORKERS", "4")))
     r.add_argument("--maintenance-work-mem", default=os.environ.get("CHMIG_MAINTENANCE_WORK_MEM", "1GB"))
+    _copy_args(r, os.environ)
     r.add_argument("--batch", type=int, default=20000)
     r.add_argument("--interval", type=float, default=1.0)
     r.set_defaults(fn=cmd_run, skip_schema=False, no_defer_indexes=False, save_schema=None, once=False)
@@ -336,6 +341,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _exit_on_sigterm(signum, frame):
     raise SystemExit(128 + signum)
+
+
+def _copy_args(p, env) -> None:
+    p.add_argument("--chunk-mb", type=float, default=float(env.get("CHMIG_CHUNK_MB", "128")),
+                   help="split tables into chunks of about this much heap (default 128)")
+    p.add_argument("--consistent-snapshot", action="store_true",
+                   default=env.get("CHMIG_CONSISTENT_SNAPSHOT", "").lower() in ("1", "true", "yes"),
+                   help="read every chunk from one exported snapshot (small databases only: "
+                        "it stops vacuum on the source for the whole copy)")
 
 
 def graceful_stop(args) -> bool:

@@ -34,13 +34,48 @@ drives it.
 
 ## What chmig keeps
 
-* The same overall shape: schema copy → capture triggers → snapshot copy →
+* The same overall shape: schema copy → capture triggers → initial copy →
   apply loop → REVOKE cutover → verify → cleanup.
 * Changes are logged as keys only, and the applier re-reads current rows from
   the source, so applying is idempotent.
 * Index deferral during the copy (including the `ON ONLY` fix), the scope rules
   that leave extension-owned objects alone, generated-column handling, and the
   primary-key preflight.
+
+## Initial copy without a long snapshot
+
+This design comes from Colton Shepard's pg_triggerfish prototype.
+
+Capture is committed on every table before the copy starts, and the applier
+only runs once the copy is done. So a chunk can be read at any moment after
+that, in its own short transaction. A row unchanged since capture started is
+copied correctly. A row changed since then is in the queue, and the applier
+re-reads it, whatever version the chunk saw.
+
+* Tables (or each leaf partition) are split into ctid ranges of
+  `--chunk-mb` (128 MB). The last chunk is open-ended, which covers growth.
+* Each chunk is COPYed straight into the target table and committed with its
+  row in `_chmig.copy_chunks`, so a restart redoes only unfinished chunks.
+* A non-HOT update can move a row into a chunk that hasn't been read yet, so
+  the row is read twice. That chunk then fails on the primary key, and is redone
+  through a temp table with `INSERT … ON CONFLICT DO NOTHING` in key order,
+  which avoids deadlocks between workers. Its table's remaining chunks go
+  straight to that path.
+* `--consistent-snapshot` keeps the older mode, where every chunk reads one
+  exported snapshot. It never deduplicates, but it stops vacuum on the source
+  for the whole copy.
+
+Local run with pgbench scale 300 (4.9 GB, 30M rows), 4 workers, and pgbench
+writing with 4 clients during the copy:
+
+| copy mode | load time | dead tuples vacuum couldn't remove |
+|---|---|---|
+| one exported snapshot | 91 s | grew without limit: 25k → 93k in 60 s |
+| chunked (default) | 133 s (15 of 31 chunks deduplicated) | flat: 4k–22k |
+| pg_triggerfish | 247 s (2 deadlocks, 3 runs) | flat: ≤ 11k |
+
+With an idle source, the chunked copy took 70 s, against 79 s for the
+snapshot mode. Reproduce with `bench/compare_tools.sh`.
 
 ## What chmig changes, and why
 
@@ -50,8 +85,8 @@ drives it.
 | Capture on plain tables | Row-level plpgsql trigger: one call per row | **Statement-level** triggers with transition tables: one call per statement, one set-based INSERT. A key change is caught by a row trigger whose `WHEN` runs in C |
 | Capture on partitioned tables | Leaf partitions enrolled at setup. **Partitions created later are silently not replicated** (a known pg_partman caveat) | Row trigger on the **parent**. Postgres clones it onto existing and future partitions, so writes straight into a leaf are captured too |
 | TRUNCATE | Not captured | Captured and replayed |
-| Initial copy | Bucardo `onetimecopy`. A restart re-copies from scratch | Parallel COPY streams sharing one `pg_export_snapshot()`. **Resumable per table**: finished tables are kept after a crash or restart |
-| Apply | Bucardo KID | One REPEATABLE READ snapshot per round on the source, one transaction on the target with `session_replication_role = replica`. Consumes the queue with `DELETE … RETURNING`, so in-flight transactions can't be skipped |
+| Initial copy | Bucardo `onetimecopy`. A restart re-copies from scratch | Parallel COPY of ctid-range chunks, each in its own short transaction, so **no snapshot pins the source's vacuum horizon** and one large table is split across workers. **Resumable per chunk** |
+| Apply | Bucardo KID | One REPEATABLE READ snapshot per round on the source, taken after `ACCESS SHARE` locks on the tables it reads (so a concurrent TRUNCATE can't make a table look empty), one transaction on the target with `session_replication_role = replica`. Consumes the queue with `DELETE … RETURNING`, so in-flight transactions can't be skipped |
 | Other app credentials | Need privileges on the `bucardo` schema | App roles get INSERT-only access to delta tables. A stray row there just makes the applier re-read that key |
 | Cutover freeze | `REVOKE … ON ALL TABLES IN SCHEMA`; revert re-`GRANT`s everything | Per-table REVOKE that records exactly what each role held, so revert restores the original ACLs. Waits for transactions that began before the freeze, then drains, syncs sequences and verifies |
 | Trigger install | Can queue behind long queries and block app writes | Short `lock_timeout` with backoff, one table per transaction |
@@ -137,7 +172,5 @@ The FDE is right that triggers don't scale without limit. Specifically:
   are migrated as separate tables.
 * A TRUNCATE aimed directly at a partition of a partitioned table isn't
   captured. Statement triggers don't clone to partitions.
-* Each table is copied by one stream. Splitting very large tables by key
-  range would be the next copy speed-up.
 * Tested against local PG16 only. It hasn't been run against real Heroku or
   ClickHouse managed Postgres endpoints yet.

@@ -155,7 +155,9 @@ def run(*args) -> int:
     return main(list(args))
 
 
-def test_full_migration(dbs):
+@pytest.mark.parametrize("copy_mode", [["--chunk-mb", "0.02"], ["--consistent-snapshot"]],
+                         ids=["tiny-chunks", "consistent-snapshot"])
+def test_full_migration(dbs, copy_mode):
     src, dst, other = dbs
     common = ["--source", src, "--target", dst]
 
@@ -169,7 +171,10 @@ def test_full_migration(dbs):
     with psycopg.connect(src, autocommit=True) as c:
         c.execute("TRUNCATE scratch")
         c.execute("INSERT INTO scratch SELECT g, -g FROM generate_series(1,50) g")
-    assert run(*common, "copy", "--workers", "3") == 0
+    assert run(*common, "copy", "--workers", "3", *copy_mode) == 0
+    if copy_mode[0] == "--chunk-mb":
+        with psycopg.connect(dst, autocommit=True) as d:
+            assert d.execute("SELECT max(chunks) FROM _chmig.copy_plan").fetchone()[0] > 1
     for _ in range(3):
         time.sleep(1)
         assert run(*common, "sync", "--once") == 0
@@ -235,6 +240,26 @@ def test_resume_copy_after_partial_failure(dbs):
     assert run(*common, "sync", "--once") == 0
     # 1 = only warnings (sequences are synced at cutover, not before)
     assert run(*common, "verify", "--checksum") == 1
+
+
+def test_copy_chunk_redone_with_dedup_on_duplicate_key(dbs):
+    """A row read twice (it moved to another chunk mid-copy) must not fail the copy."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        row = c.execute("SELECT k, v FROM kv ORDER BY k LIMIT 1").fetchone()
+    with psycopg.connect(dst, autocommit=True) as d:
+        # Pretend an earlier chunk of kv already landed this row.
+        d.execute("SET session_replication_role = replica")
+        d.execute("INSERT INTO kv VALUES (%s, %s)", row)
+        d.execute("CREATE TABLE IF NOT EXISTS _chmig.copy_chunks (unit text PRIMARY KEY, tbl text NOT NULL, "
+                  "rows bigint, bytes bigint, dedup bool NOT NULL DEFAULT false, finished_at timestamptz NOT NULL DEFAULT now())")
+        d.execute("INSERT INTO _chmig.copy_chunks (unit, tbl, rows, bytes) VALUES ('public.kv#elsewhere', 'public.kv', 1, 1)")
+    assert run(*common, "copy") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT dedup FROM _chmig.copy_chunks WHERE unit = 'public.kv#0'").fetchone()[0] is True
+    assert run(*common, "verify", "--checksum") == 1  # warnings only: sequences sync at cutover
 
 
 def _wait(pred, timeout=60, step=0.3):

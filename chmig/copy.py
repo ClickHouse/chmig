@@ -1,13 +1,32 @@
-"""Initial data copy: parallel COPY streams sharing one exported snapshot.
+"""Initial data copy: parallel, resumable ctid-range chunks.
 
 Correctness argument: capture triggers are committed on every table *before*
-the snapshot is taken, so every change not visible in the snapshot is in a
-delta table. The applier re-reads current rows by key, so changes that *are*
-in the snapshot and also queued are simply re-applied (idempotent).
+the copy starts, so every change made after a chunk was read is in a delta
+table, and the applier (which only runs once the copy is done) re-reads those
+rows by key. A chunk can therefore be read at any moment after capture was
+installed, in its own short transaction:
 
-Because of that, the copy is resumable table by table: a table finished in an
-earlier attempt (and an older snapshot) is still made correct by the deltas
-queued since capture was installed. Unfinished tables are emptied and redone.
+* a row unchanged since capture started is copied correctly;
+* a row changed since then is queued and re-applied later, whatever version
+  of it the chunk saw.
+
+So no snapshot spans the copy. That keeps the source's vacuum horizon moving
+(a long exported snapshot stops autovacuum on the source for hours on a big
+database), lets one large table be split across workers, and makes the copy
+resumable chunk by chunk. This chunked design follows pg_triggerfish by
+Colton Shepard.
+
+A row moved to another chunk by a non-HOT update while the copy runs can be
+read twice. Chunks are COPYed straight into the target table; a chunk that
+hits a duplicate key is redone through a temp table with
+`INSERT ... ON CONFLICT DO NOTHING` in key order (ordered so that two workers
+never deadlock on each other's keys). The duplicate's newer version arrives
+through the change queue anyway.
+
+`snapshot=True` keeps the older mode: every chunk reads one exported
+snapshot, so the copy is a single consistent image. That suits small
+databases; on large ones it pins the source's vacuum horizon for the whole
+copy.
 """
 from __future__ import annotations
 
@@ -15,103 +34,216 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 
 import psycopg
-from psycopg import sql
+from psycopg import errors, sql
 
 from .catalog import Table
-from .db import SCHEMA, qcols, stream_copy
+from .db import SCHEMA, qcols, server_version_num, stream_copy
 
 log = logging.getLogger("chmig")
 
+DEFAULT_CHUNK_MB = 128
+_DEDUP_TABLES: set[str] = set()  # tables that hit a duplicate this run
+RETRIES = 5
 
-def _done(dst) -> set[str]:
-    return {r[0] for r in dst.execute(f"SELECT tbl FROM {SCHEMA}.copy_progress WHERE status = 'done'").fetchall()}
+
+@dataclass
+class Chunk:
+    table: Table
+    part: str        # schema.name of the heap the chunk reads: the table, or one leaf partition
+    part_ident: sql.Composable
+    index: int
+    count: int
+    pages: int       # pages per chunk; 0 = whole relation in one chunk
+
+    @property
+    def unit(self) -> str:
+        return f"{self.part}#{self.index}"
+
+    def where(self) -> sql.Composable:
+        if self.pages == 0 or self.count == 1:
+            return sql.SQL("")
+        lo = sql.SQL("ctid >= {}::tid").format(sql.Literal(f"({self.index * self.pages},0)"))
+        if self.index == self.count - 1:  # open-ended: covers growth since planning
+            return sql.SQL(" WHERE ") + lo
+        hi = sql.SQL("ctid < {}::tid").format(sql.Literal(f"({(self.index + 1) * self.pages},0)"))
+        return sql.SQL(" WHERE ") + lo + sql.SQL(" AND ") + hi
 
 
-def _size_order(src, tables: list[Table]) -> list[Table]:
-    sizes = {}
+def ensure_tables(dst) -> None:
+    dst.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.copy_plan (
+        part text PRIMARY KEY, tbl text NOT NULL, chunks int NOT NULL, pages int NOT NULL)""")
+    dst.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.copy_chunks (
+        unit text PRIMARY KEY, tbl text NOT NULL, rows bigint, bytes bigint, dedup bool NOT NULL DEFAULT false,
+        finished_at timestamptz NOT NULL DEFAULT now())""")
+
+
+def _heaps(src, t: Table) -> list[tuple[str, str, int]]:
+    """The heaps a table's rows live in, as (schema, name, size in pages): the
+    table itself, or each leaf partition of a partitioned table."""
+    rels = ("SELECT p.relid FROM pg_partition_tree(%(o)s::oid) p JOIN pg_class c ON c.oid = p.relid "
+            "WHERE p.isleaf AND c.relkind = 'r'") if t.kind == "p" else "SELECT %(o)s::oid"
+    return [(s, n, pages) for s, n, pages in src.execute(
+        f"SELECT n.nspname, c.relname, (pg_relation_size(c.oid) / current_setting('block_size')::int)::bigint "
+        f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid IN ({rels}) ORDER BY 1, 2",
+        {"o": t.oid}).fetchall()]
+
+
+def plan(src, dst, tables: list[Table], chunk_mb: float) -> list[Chunk]:
+    """Fix each heap's chunk count the first time it is seen, so a resumed copy
+    reuses the same boundaries. Returns every chunk, largest heaps first."""
+    tid_range = server_version_num(src) >= 140000  # TID range scans; older servers would seq-scan per chunk
+    block = int(src.execute("SELECT current_setting('block_size')").fetchone()[0])
+    want_pages = max(1, int(chunk_mb * 1024 * 1024 // block))
+    planned = {p: (c, pg) for p, c, pg in dst.execute(f"SELECT part, chunks, pages FROM {SCHEMA}.copy_plan")}
+    out: list[tuple[int, Chunk]] = []
     for t in tables:
-        sizes[t.fqn] = src.execute(
-            "SELECT GREATEST(pg_total_relation_size(%(o)s::oid), "
-            "COALESCE((SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree(%(o)s::oid)), 0))",
-            {"o": t.oid}).fetchone()[0]
-    # Largest first so the long pole starts immediately.
-    return sorted(tables, key=lambda t: sizes[t.fqn], reverse=True)
+        for s, n, pages in _heaps(src, t):
+            part = f"{s}.{n}"
+            if part not in planned:
+                count = max(1, -(-pages // want_pages)) if tid_range else 1
+                planned[part] = (count, want_pages if count > 1 else 0)
+                dst.execute(f"INSERT INTO {SCHEMA}.copy_plan (part, tbl, chunks, pages) VALUES (%s, %s, %s, %s)",
+                            (part, t.fqn, *planned[part]))
+            count, per = planned[part]
+            for i in range(count):
+                out.append((pages, Chunk(t, part, sql.Identifier(s, n), i, count, per)))
+    out.sort(key=lambda pc: (-pc[0], pc[1].part, pc[1].index))
+    return [c for _, c in out]
 
 
-def copy_table(src_url: str, dst_url: str, snapshot: str | None, t: Table, replica_role: bool) -> tuple[int, int]:
+def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, replica_role: bool) -> tuple[int, int, bool]:
+    t = c.table
+    cols = qcols(t.cols)
+    read = sql.SQL("COPY (SELECT {} FROM ONLY {}{}) TO STDOUT").format(cols, c.part_ident, c.where())
     with psycopg.connect(src_url, autocommit=True, application_name="chmig-copy") as src, \
          psycopg.connect(dst_url, autocommit=True, application_name="chmig-copy") as dst:
-        src.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        dst.execute("BEGIN")
-        if snapshot:
-            src.execute(sql.SQL("SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
-        if replica_role:
-            dst.execute("SET LOCAL session_replication_role = replica")
-        dst.execute(f"INSERT INTO {SCHEMA}.copy_progress(tbl, status, started_at) VALUES (%s, 'copying', now()) "
-                    "ON CONFLICT (tbl) DO UPDATE SET status='copying', started_at=now(), error=NULL", (t.fqn,))
-        # Leftovers from an interrupted attempt. DELETE, not TRUNCATE, because
-        # TRUNCATE refuses tables referenced by foreign keys.
-        if dst.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(t.ident)).fetchone()[0]:
-            log.info("%s: clearing partial data from an earlier attempt", t.fqn)
-            dst.execute(sql.SQL("DELETE FROM {}").format(t.ident))
-        cols = qcols(t.cols)
-        moved = stream_copy(
-            src.cursor(), sql.SQL("COPY (SELECT {} FROM {}) TO STDOUT").format(cols, t.from_clause),
-            dst.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, cols))
-        rows = dst.execute(sql.SQL("SELECT count(*) FROM {}").format(t.ident)).fetchone()[0]
-        dst.execute(f"UPDATE {SCHEMA}.copy_progress SET status='done', rows=%s, bytes=%s, finished_at=now() "
-                    "WHERE tbl=%s", (rows, moved, t.fqn))
-        dst.execute("COMMIT")
-        src.execute("COMMIT")
-        return rows, moved
+        dedup = c.table.fqn in _DEDUP_TABLES
+        for attempt in range(1, RETRIES + 1):
+            try:
+                return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup)
+            except errors.UniqueViolation:
+                if dedup:
+                    raise
+                # A row moved between chunks while the copy ran; redo this chunk
+                # with dedup. Rows of a table that is being updated keep moving,
+                # so its remaining chunks go straight to dedup too.
+                dedup = True
+                _DEDUP_TABLES.add(c.table.fqn)
+                log.info("%s chunk %d/%d: duplicate key (row moved during copy), redoing with dedup",
+                         c.part, c.index + 1, c.count)
+            except (errors.DeadlockDetected, errors.SerializationFailure) as e:
+                if attempt == RETRIES:
+                    raise
+                log.info("%s chunk %d/%d: %s, retrying", c.part, c.index + 1, c.count, type(e).__name__)
+                time.sleep(0.2 * attempt)
+            finally:
+                for conn in (src, dst):
+                    if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                        conn.execute("ROLLBACK")
+        raise RuntimeError(f"{c.part} chunk {c.index}: gave up after {RETRIES} attempts")
 
 
-def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, replica_role: bool) -> list[str]:
-    with psycopg.connect(dst_url, autocommit=True) as dst:
-        done = _done(dst)
-    with psycopg.connect(src_url, autocommit=True) as s:
-        todo = _size_order(s, [t for t in tables if t.fqn not in done])
+def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) -> tuple[int, int, bool]:
+    t = c.table
+    src.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    if snapshot:
+        src.execute(sql.SQL("SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
+    dst.execute("BEGIN")
+    if replica_role:
+        dst.execute("SET LOCAL session_replication_role = replica")
+    if not dedup:
+        cur = dst.cursor()
+        moved = stream_copy(src.cursor(), read, cur, sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, cols))
+        rows = cur.rowcount
+    else:
+        dst.execute(sql.SQL("CREATE TEMP TABLE chmig_chunk ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA")
+                    .format(cols, t.ident))
+        moved = stream_copy(src.cursor(), read, dst.cursor(), sql.SQL("COPY chmig_chunk ({}) FROM STDIN").format(cols))
+        order = qcols(t.key_cols) if t.key_cols else sql.SQL("1")
+        rows = dst.execute(sql.SQL(
+            "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE SELECT {} FROM chmig_chunk ORDER BY {} ON CONFLICT DO NOTHING")
+            .format(t.ident, cols, cols, order)).rowcount
+    dst.execute(f"INSERT INTO {SCHEMA}.copy_chunks (unit, tbl, rows, bytes, dedup) VALUES (%s, %s, %s, %s, %s)",
+                (c.unit, t.fqn, rows, moved, dedup))
+    dst.execute("COMMIT")
+    src.execute("COMMIT")
+    return rows, moved, dedup
+
+
+def initial_copy(src_url: str, dst_url: str, tables: list[Table], workers: int, replica_role: bool,
+                 chunk_mb: float = DEFAULT_CHUNK_MB, snapshot: bool = False) -> list[str]:
+    with psycopg.connect(dst_url, autocommit=True) as dst, psycopg.connect(src_url, autocommit=True) as src:
+        ensure_tables(dst)
+        chunks = plan(src, dst, tables, chunk_mb)
+        done = {u for (u,) in dst.execute(f"SELECT unit FROM {SCHEMA}.copy_chunks")}
+        started = {tb for (tb,) in dst.execute(f"SELECT DISTINCT tbl FROM {SCHEMA}.copy_chunks")}
+        # A table with no finished chunk should be empty on the target. Anything
+        # there is from an interrupted older attempt: clear it so it can't linger.
+        for t in tables:
+            if t.fqn not in started and dst.execute(
+                    sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(t.ident)).fetchone()[0]:
+                log.info("%s: clearing data from an earlier attempt", t.fqn)
+                with dst.transaction():
+                    if replica_role:
+                        dst.execute("SET LOCAL session_replication_role = replica")
+                    dst.execute(sql.SQL("DELETE FROM {}").format(t.ident))
+        for t in tables:
+            dst.execute(f"INSERT INTO {SCHEMA}.copy_progress(tbl, status, started_at) VALUES (%s, 'copying', now()) "
+                        "ON CONFLICT (tbl) DO UPDATE SET status = CASE WHEN copy_progress.status = 'done' "
+                        "THEN 'done' ELSE 'copying' END, error = NULL", (t.fqn,))
+    todo = [c for c in chunks if c.unit not in done]
     if done:
-        log.info("resuming copy: %d tables already done, %d to go", len(done), len(todo))
-    if not todo:
-        return []
-
-    # Hold an exporting transaction open for the whole copy so every worker
-    # reads the same snapshot (consistent across tables, and FKs line up).
-    coord = psycopg.connect(src_url, autocommit=True, application_name="chmig-snapshot")
-    coord.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    snapshot = coord.execute("SELECT pg_export_snapshot()").fetchone()[0]
-    log.info("exported snapshot %s; copying %d tables with %d workers", snapshot, len(todo), workers)
-
-    failures: list[str] = []
-    started = time.time()
+        log.info("resuming copy: %d chunks already done, %d to go", len(done), len(todo))
+    failures: set[str] = set()
+    t0 = time.time()
+    total = {"rows": 0, "bytes": 0, "n": 0, "dedup": 0}
     lock = threading.Lock()
-    total = {"rows": 0, "bytes": 0, "n": 0}
+    coord = None
+    snap = None
+    if snapshot and todo:
+        coord = psycopg.connect(src_url, autocommit=True, application_name="chmig-snapshot")
+        coord.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        snap = coord.execute("SELECT pg_export_snapshot()").fetchone()[0]
+        log.info("exported snapshot %s (consistent-snapshot mode)", snap)
+    log.info("copying %d chunks of %d tables with %d workers", len(todo), len(tables), workers)
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(copy_table, src_url, dst_url, snapshot, t, replica_role): t for t in todo}
+            futs = {pool.submit(copy_chunk, src_url, dst_url, c, snap, replica_role): c for c in todo}
             for f in as_completed(futs):
-                t = futs[f]
+                c = futs[f]
                 try:
-                    rows, moved = f.result()
+                    rows, moved, dedup = f.result()
                     with lock:
                         total["rows"] += rows
                         total["bytes"] += moved
                         total["n"] += 1
-                    log.info("[%d/%d] copied %s: %s rows, %.1f MB", total["n"], len(todo), t.fqn,
-                             f"{rows:,}", moved / 1e6)
+                        total["dedup"] += dedup
+                    log.info("[%d/%d] %s chunk %d/%d: %s rows, %.1f MB", total["n"], len(todo), c.part,
+                             c.index + 1, c.count, f"{rows:,}", moved / 1e6)
                 except Exception as e:  # keep going; report at the end
-                    failures.append(t.fqn)
-                    log.error("copy of %s failed: %s", t.fqn, e)
-                    with psycopg.connect(dst_url, autocommit=True) as dst:
-                        dst.execute(f"UPDATE {SCHEMA}.copy_progress SET status='failed', error=%s WHERE tbl=%s",
-                                    (str(e), t.fqn))
+                    failures.add(c.table.fqn)
+                    log.error("copy of %s chunk %d failed: %s", c.part, c.index, e)
     finally:
-        coord.execute("ROLLBACK")
-        coord.close()
-    secs = time.time() - started
-    log.info("initial copy finished in %.0fs: %s rows, %.1f MB (%.1f MB/s)", secs, f"{total['rows']:,}",
-             total["bytes"] / 1e6, total["bytes"] / 1e6 / max(secs, 1e-9))
-    return failures
+        if coord:
+            coord.execute("ROLLBACK")
+            coord.close()
+    with psycopg.connect(dst_url, autocommit=True) as dst:
+        for fqn in failures:
+            dst.execute(f"UPDATE {SCHEMA}.copy_progress SET status='failed' WHERE tbl=%s", (fqn,))
+        # A table is done once every planned chunk of every heap is in.
+        dst.execute(f"""
+            UPDATE {SCHEMA}.copy_progress p SET status = 'done', finished_at = now(),
+                   rows = coalesce(h.rows, 0), bytes = coalesce(h.bytes, 0)
+            FROM {SCHEMA}.copy_progress p2
+            LEFT JOIN (SELECT tbl, sum(chunks) n FROM {SCHEMA}.copy_plan GROUP BY tbl) need ON need.tbl = p2.tbl
+            LEFT JOIN (SELECT tbl, count(*) n, sum(rows)::bigint rows, sum(bytes)::bigint bytes
+                       FROM {SCHEMA}.copy_chunks GROUP BY tbl) h ON h.tbl = p2.tbl
+            WHERE p.tbl = p2.tbl AND p.status = 'copying' AND coalesce(h.n, 0) >= coalesce(need.n, 0)""")
+    secs = time.time() - t0
+    log.info("initial copy finished in %.0fs: %s rows, %.1f MB (%.1f MB/s), %d chunks deduplicated",
+             secs, f"{total['rows']:,}", total["bytes"] / 1e6, total["bytes"] / 1e6 / max(secs, 1e-9),
+             total["dedup"])
+    return sorted(failures)

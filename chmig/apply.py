@@ -72,10 +72,10 @@ class Applier:
     def _pending(self) -> set[int]:
         """One round trip: which tables have queued keys (0 = a TRUNCATE is queued).
 
-        Runs as the first statement of the round's REPEATABLE READ transaction,
-        so it sees the same snapshot as the DELETEs that follow. Idle rounds and
-        tables with nothing queued then cost no further round trips at all,
-        which matters when the migrator sits far from Heroku or the target.
+        Runs before the round's transaction. A key it sees is committed, so the
+        round's snapshot sees it too. Idle rounds and tables with nothing queued
+        then cost no further round trips, which matters when the migrator sits
+        far from the source or the target.
         """
         probes = [sql.SQL("SELECT 0::bigint WHERE EXISTS (SELECT 1 FROM {}.truncates)").format(
             sql.Identifier(SCHEMA))]
@@ -134,19 +134,33 @@ class Applier:
     def _round(self) -> int:
         s, d = self.src, self.dst
         self.saturated = False
+        pending = self._pending()
+        if not pending:
+            self.rounds_idle += 1
+            return 0
+        # TRUNCATE is not MVCC-safe: one that commits after this round's
+        # snapshot would make its table look empty to the round, which would
+        # then delete the queued keys on the target. ACCESS SHARE locks taken
+        # before the snapshot exists (LOCK does not take one) mean any TRUNCATE
+        # of these tables either committed first, with its marker visible, or
+        # waits for the round to finish. pg_dump does the same; the fix comes
+        # from pg_triggerfish.
+        locked = [t.ident for t in self.tables if t.oid in pending]
         s.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         try:
-            pending = self._pending()
-        except BaseException:
+            if locked:
+                s.execute("SET LOCAL lock_timeout = '2s'")
+                s.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(sql.SQL(", ").join(locked)))
+                s.execute("SET LOCAL lock_timeout = 0")
+        except BaseException as e:
             try:
                 s.execute("ROLLBACK")
             except psycopg.Error:
                 pass  # keep the original exception, not a secondary one
+            if isinstance(e, psycopg.errors.LockNotAvailable):
+                log.info("a table is locked (TRUNCATE or DDL running); retrying next round")
+                return 0
             raise
-        if not pending:
-            s.execute("COMMIT")
-            self.rounds_idle += 1
-            return 0
         d.execute("BEGIN")
         try:
             if self.replica_role:
