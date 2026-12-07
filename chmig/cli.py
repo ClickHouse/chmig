@@ -17,7 +17,7 @@ from .catalog import discover, schemas_of
 from .copy import initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
-from .keycheck import check_keys
+from .keycheck import EXIT_KEY_CORRUPTION, KeyCorruption, check_keys
 from .verify import verify
 
 log = logging.getLogger("chmig")
@@ -72,7 +72,7 @@ def cmd_setup(args):
             log.error("setup stopped: primary keys on the source are corrupt (see above). Nothing was "
                       "installed on the source. Fix them, or pass --skip-key-check to migrate anyway "
                       "(verify will then report the affected tables as mismatched)")
-            return 2
+            return EXIT_KEY_CORRUPTION
     capture.install(args.source, tables, lock_timeout=args.lock_timeout)
     if started:
         log.info("setup re-run: capture re-checked on %d tables; phase stays %s", len(tables), phase)
@@ -139,6 +139,14 @@ def _phase(args):
         return target.get_state(dst, "phase")
 
 
+def _park(why: str) -> int:
+    """Stop working but keep the process alive: a restart loop would rescan the source every minute."""
+    log.error("%s. The worker is parked and will not retry; fix the keys on the source (see above), "
+              "then restart it.", why)
+    STOP.wait()
+    return EXIT_KEY_CORRUPTION
+
+
 def cmd_run(args):
     """Long-running worker (Heroku `worker` dyno, systemd, docker run -d).
 
@@ -158,11 +166,19 @@ def cmd_run(args):
                     waited = True
                 STOP.wait(15)
                 continue
-            if cmd_setup(args) != 0:
+            rc = cmd_setup(args)
+            if rc == EXIT_KEY_CORRUPTION:
+                return _park("setup found corrupt primary keys on the source")
+            if rc != 0:
                 log.error("setup failed; retrying in 60s (fix the reported problem meanwhile)")
                 STOP.wait(60)
         elif phase in ("ready_to_copy", "copying"):
-            if cmd_copy(args) == 2:
+            try:
+                rc = cmd_copy(args)
+            except KeyCorruption as e:
+                log.error("%s", e)
+                return _park("the copy found two source rows with one primary key")
+            if rc == 2:
                 log.error("copy incomplete; retrying failed tables in 60s")
                 STOP.wait(60)
         elif phase == "rebuilding_indexes":
@@ -175,7 +191,11 @@ def cmd_run(args):
             # Keep syncing after cutover too: it is a no-op once the source is
             # frozen, and it keeps the target current if the cutover is reverted.
             args.once = False
-            cmd_sync(args)
+            try:
+                cmd_sync(args)
+            except KeyCorruption as e:
+                log.error("%s", e)
+                return _park("applying changes found two source rows with one primary key")
         else:
             log.info("phase %s: nothing for the worker to do", phase)
             STOP.wait(60)
@@ -233,7 +253,7 @@ def cmd_revert(args):
 def cmd_check_keys(args):
     with psycopg.connect(args.source, autocommit=True) as src:
         tables = discover(src, args.schema, args.exclude_table)
-    return 2 if check_keys(args.source, tables, use_amcheck=not args.no_amcheck) else 0
+    return EXIT_KEY_CORRUPTION if check_keys(args.source, tables, use_amcheck=not args.no_amcheck) else 0
 
 
 def cmd_verify(args):
@@ -416,6 +436,9 @@ def main(argv=None) -> int:
     args.source = writable(args.source)
     try:
         return args.fn(args) or 0
+    except KeyCorruption as e:
+        log.error("%s", e)
+        return EXIT_KEY_CORRUPTION
     except Exception as e:
         log.error("%s", e)
         if args.verbose:

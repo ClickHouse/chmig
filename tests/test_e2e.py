@@ -590,7 +590,7 @@ def test_corrupt_primary_key_is_detected(dbs):
     admin = _corrupt_pk(src)
     common = ["--source", src, "--target", dst]
     # The app role cannot create amcheck, so this is the heap duplicate scan.
-    assert run(*common, "check-keys") == 2
+    assert run(*common, "check-keys") == 3
     # As superuser amcheck runs too (and is dropped again afterwards).
     from chmig.catalog import discover
     from chmig.keycheck import check_keys
@@ -601,7 +601,7 @@ def test_corrupt_primary_key_is_detected(dbs):
     with psycopg.connect(admin, autocommit=True) as a:
         assert a.execute("SELECT count(*) FROM pg_extension WHERE extname = 'amcheck'").fetchone()[0] == 0
     # setup refuses and installs nothing on the source.
-    assert run(*common, "setup") == 2
+    assert run(*common, "setup") == 3
     with psycopg.connect(src, autocommit=True) as c:
         assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'chmig%'").fetchone()[0] == 0
     # Forced through, the copy keeps one of the two rows, and verify reports the table.
@@ -616,4 +616,41 @@ def test_consistent_snapshot_copy_fails_on_duplicate_key(dbs):
     _corrupt_pk(src)
     common = ["--source", src, "--target", dst]
     assert run(*common, "setup", "--skip-key-check") == 0
-    assert run(*common, "copy", "--consistent-snapshot") != 0
+    assert run(*common, "copy", "--consistent-snapshot") == 3
+
+
+def test_missing_index_entry_found_without_amcheck(dbs):
+    """A heap row the key index never saw, with no duplicate key: amcheck-free path must still catch it."""
+    src, dst, _ = dbs
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_m (id int PRIMARY KEY, v text)")
+        c.execute("INSERT INTO pk_m SELECT g, 'v' FROM generate_series(1, 100) g")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'pk_m_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO pk_m VALUES (1000, 'unindexed')")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'pk_m_pkey'::regclass")
+    assert run("--source", src, "--target", dst, "check-keys", "--no-amcheck") == 3
+
+
+def test_duplicate_key_after_setup_is_caught_by_verify(dbs):
+    """Corruption that appears after setup: apply keeps one of the rows, and verify reports the table."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        k = c.execute("SELECT min(id) FROM customers").fetchone()[0]
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'customers_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO customers (id, email, name) VALUES (%s, 'dup@example.com', 'dup')", (k,))
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'customers_pkey'::regclass")
+    assert run(*common, "sync", "--once") == 0
+    assert run(*common, "verify") == 2
+    assert run(*common, "check-keys") == 3

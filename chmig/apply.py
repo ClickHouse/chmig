@@ -108,6 +108,9 @@ class Applier:
         stream_copy(s.cursor(), sql.SQL("COPY {} TO STDOUT").format(batch),
                     d.cursor(), sql.SQL("COPY {} FROM STDIN").format(batch))
         d.execute(sql.SQL("DELETE FROM {} t USING {} b WHERE {}").format(t.ident, batch, _key_eq(t, "t", "b")))
+        # A source key held by two heap rows reaches the target as one row: the
+        # planner knows the key is unique and stops at the first match. Apply
+        # cannot see that corruption; check-keys (before setup) and verify can.
         stream_copy(
             s.cursor(),
             sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN {b} b ON {eq}) TO STDOUT").format(

@@ -92,7 +92,15 @@ rows up through the index, would delete a row the index misses. So:
   on every primary key and unique index in scope, with `checkunique` on amcheck
   1.4+ (PG 17+), creating and dropping the extension if the role may. It also
   scans the heap for duplicate keys with index scans off, unless amcheck already
-  checked uniqueness. `--skip-key-check` overrides.
+  checked uniqueness. When amcheck can't run, it also compares the heap row
+  count with the count reached through the key index, in one snapshot, which
+  catches rows the index misses. On Heroku the role can create amcheck but may
+  not execute its functions, so this amcheck-free path is the one that runs
+  there. `--skip-key-check` overrides.
+- A key problem exits with code 3. `chmig run` then parks: it logs the reason
+  and waits for a restart instead of rescanning the source every minute.
+- Apply can't see a duplicate key. The planner treats the key as unique and
+  joins to the first matching row, so one of the duplicates reaches the target.
 - A consistent-snapshot copy treats a duplicate key as corruption and fails,
   since rows cannot move under one snapshot.
 - Every verify reads the source heap with index scans off, so duplicates or rows

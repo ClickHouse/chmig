@@ -266,6 +266,7 @@ def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapsh
         snap = coord.execute("SELECT pg_export_snapshot()").fetchone()[0]
         log.info("exported snapshot %s (consistent-snapshot mode)", snap)
     log.info("copying %d chunks of %d tables with %d workers", len(todo), len(tables), workers)
+    corrupt = None
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {pool.submit(copy_chunk, src_url, dst_url, c, snap, replica_role): c for c in todo}
@@ -282,6 +283,10 @@ def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapsh
                              c.index + 1, c.count, f"{rows:,}", moved / 1e6)
                 except Rewritten:
                     rewritten[c.part] = c.table.fqn
+                except KeyCorruption as e:
+                    corrupt = corrupt or e
+                    failures.add(c.table.fqn)
+                    log.error("copy of %s chunk %d: %s", c.part, c.index, e)
                 except Exception as e:  # keep going; report at the end
                     failures.add(c.table.fqn)
                     log.error("copy of %s chunk %d failed: %s", c.part, c.index, e)
@@ -305,4 +310,6 @@ def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapsh
     log.info("initial copy finished in %.0fs: %s rows, %.1f MB (%.1f MB/s), %d chunks deduplicated",
              secs, f"{total['rows']:,}", total["bytes"] / 1e6, total["bytes"] / 1e6 / max(secs, 1e-9),
              total["dedup"])
+    if corrupt:
+        raise corrupt  # the failed tables are marked; retrying cannot help
     return sorted(failures), rewritten
