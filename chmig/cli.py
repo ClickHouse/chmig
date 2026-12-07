@@ -48,7 +48,11 @@ def cmd_setup(args):
         log.error("preflight failed; fix the FAIL items or pass --force")
         return 2
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
-        tables = discover(src, args.schema, args.exclude_table)
+        phase = target.get_state(dst, "phase")
+        started = phase not in (None, "ready_to_copy")
+        # Once the copy has started, a re-run must not widen the scope (a new
+        # table would get capture but never be copied) or rewind the phase.
+        tables = _tables(args, src) if started else discover(src, args.schema, args.exclude_table)
         skip_schema = args.skip_schema or bool(target.get_state(dst, "schema_copied"))
         if skip_schema:
             log.info("schema already on target; skipping schema copy")
@@ -63,6 +67,9 @@ def cmd_setup(args):
             target.set_state(dst, "indexes_deferred", True)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
     capture.install(args.source, tables, lock_timeout=args.lock_timeout)
+    if started:
+        log.info("setup re-run: capture re-checked on %d tables; phase stays %s", len(tables), phase)
+        return 0
     with psycopg.connect(args.target, autocommit=True) as dst:
         target.set_state(dst, "phase", "ready_to_copy")
     log.info("setup complete: capture is live on %d tables. Next: chmig copy", len(tables))

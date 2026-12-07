@@ -290,8 +290,15 @@ def test_worker_survives_restart_and_concurrent_cutover(dbs):
     w = start_worker()
     assert _wait(queue_empty, 60)
 
-    # A setup re-run after the fact must be a no-op, not a schema-copy failure.
+    # A setup re-run after the fact must be a no-op: no schema-copy failure,
+    # no phase rewind, and no new table silently added to capture.
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE added_late (id int PRIMARY KEY)")
     assert run(*common, "setup") == 0
+    assert phase() == "replicating"
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgrelid = 'added_late'::regclass").fetchone()[0] == 0
+        c.execute("DROP TABLE added_late")
 
     # Keep writing while a one-off cutover runs next to the live worker.
     writer = Writer(src, src)
