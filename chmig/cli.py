@@ -119,7 +119,7 @@ def cmd_sync(args):
             try:
                 ap.run_forever(interval=args.interval, stop=STOP.is_set)
             except KeyboardInterrupt:
-                pass
+                STOP.set()  # also stops `chmig run`, which would otherwise restart sync
     finally:
         ap.close()
     return 0
@@ -334,12 +334,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def graceful_stop(args) -> bool:
+    return args.cmd == "run" or (args.cmd == "sync" and not args.once)
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
     if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+        if graceful_stop(args):
+            # Long-running loops check STOP between rounds and exit cleanly.
+            signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+        else:
+            # One-shot commands (copy, setup, cutover, sync --once, ...) never
+            # check STOP, so they keep the default: SIGTERM stops them at once.
+            # Everything they do is safe to interrupt and re-run.
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if not args.source or not args.target:
         log.error("--source/HEROKU_URL and --target/TARGET_URL are required")
         return 2
