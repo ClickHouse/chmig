@@ -79,6 +79,19 @@ writing with 4 clients during the copy:
 With an idle source, the chunked copy took 70 s, against 79 s for the
 snapshot mode. Reproduce with `bench/compare_tools.sh`.
 
+## Exact verify while writes continue
+
+`chmig verify` takes the apply lock, applies one last round with no batch limit
+while holding ACCESS SHARE locks on every table, commits the target, and then,
+before it commits the source, hashes each table twice: on the source inside that
+round's snapshot, and on the target. Both sides then describe the same moment, so
+the comparison is exact under live traffic. The hash is a sum of per-row md5s
+(from pg_triggerfish), so it needs no sort and does not depend on collation. Both
+sessions use the same TimeZone, DateStyle, float and bytea settings so values
+print the same way. While it hashes, `chmig sync` waits and TRUNCATE or DDL on the
+source waits; ordinary writes do not. `--static` compares the tables as they are,
+which is only right once writes have stopped.
+
 ## What chmig changes, and why
 
 | | Bucardo-based | chmig |

@@ -89,18 +89,18 @@ class Applier:
             found.update(r[0] for r in self.src.execute(q).fetchall())
         return found
 
-    def _apply_table(self, t: Table) -> int:
+    def _apply_table(self, t: Table, limit: int | None) -> int:
         s, d = self.src, self.dst
         # Per-table temp names (dropped at commit) avoid explicit DROPs, and the
         # CREATE ... AS row count avoids a separate count(*): fewer round trips.
         batch = sql.Identifier(f"chmig_b_{t.oid}")
         cur = s.execute(sql.SQL(
             "CREATE TEMP TABLE {b} ON COMMIT DROP AS "
-            "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
-            "RETURNING {k}) SELECT DISTINCT {k} FROM q"
-        ).format(b=batch, delta=t.delta_ident, n=sql.Literal(self.batch), k=qcols(t.key_cols)))
+            "WITH q AS (DELETE FROM {delta} {where} RETURNING {k}) SELECT DISTINCT {k} FROM q"
+        ).format(b=batch, delta=t.delta_ident, k=qcols(t.key_cols), where=sql.SQL("") if limit is None else sql.SQL(
+            "WHERE ctid = ANY(ARRAY(SELECT ctid FROM {} LIMIT {}))").format(t.delta_ident, sql.Literal(limit))))
         n = cur.rowcount
-        if n >= self.batch:
+        if limit is not None and n >= limit:
             self.saturated = True
         if n <= 0:
             return 0
@@ -115,7 +115,7 @@ class Applier:
             d.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
         return n
 
-    def round(self) -> int:
+    def round(self, check=None) -> int:
         """Apply one round across all tables. Returns keys applied.
 
         Rounds are serialized across processes with a session advisory lock on
@@ -126,18 +126,24 @@ class Applier:
         """
         self.src.execute("SELECT pg_advisory_lock(%s)", (APPLY_LOCK,))
         try:
-            return self._round()
+            return self._round(check)
         finally:
             try:
                 self.src.execute("SELECT pg_advisory_unlock(%s)", (APPLY_LOCK,))
             except psycopg.Error:
                 pass  # connection gone; the server released the lock with it
 
-    def _round(self) -> int:
+    def _round(self, check=None) -> int:
+        """check: if given, a callable(src, dst) run after the target commits but
+        while the source transaction (its snapshot and locks) is still open.
+        Such a round applies every queued key, with no batch limit, and locks
+        every table, so the source as of the snapshot and the target right then
+        must hold exactly the same rows. This is what exact verify uses.
+        """
         s, d = self.src, self.dst
         self.saturated = False
         self.blocked = False
-        pending = self._pending()
+        pending = {t.oid for t in self.tables} | {0} if check else self._pending()
         if not pending:
             self.rounds_idle += 1
             return 0
@@ -185,8 +191,10 @@ class Applier:
                         applied += 1
             for t in self.tables:
                 if t.oid in pending:
-                    applied += self._apply_table(t)
+                    applied += self._apply_table(t, None if check else self.batch)
             d.execute("COMMIT")
+            if check:
+                check(s, d)
             s.execute("COMMIT")
         except BaseException:
             for c in (d, s):

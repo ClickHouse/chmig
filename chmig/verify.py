@@ -1,4 +1,12 @@
-"""Source vs target comparison. Read-only on both sides."""
+"""Source vs target comparison.
+
+When capture is installed on the source, verify is exact even while the
+source keeps taking writes: it applies one final round that takes every queued
+key, then hashes each table on the source inside that round's snapshot and on
+the target right after the round commits (the approach comes from
+pg_triggerfish). Without capture it compares the two sides as they are, which
+only holds once writes have stopped.
+"""
 from __future__ import annotations
 
 import logging
@@ -6,8 +14,13 @@ import logging
 import psycopg
 from psycopg import sql
 
+from .apply import Applier
 from .catalog import Table, schemas_of, sequences
-from .db import qcols
+from .db import SCHEMA, qcols
+
+# Same text form for every value on both sides, whatever each server's defaults.
+_SESSION = ("SET TimeZone = 'UTC'", "SET DateStyle = 'ISO, YMD'", "SET IntervalStyle = 'postgres'",
+            "SET extra_float_digits = 3", "SET bytea_output = 'hex'")
 
 log = logging.getLogger("chmig")
 
@@ -22,27 +35,112 @@ def _count(conn, t: Table, timeout_ms: int) -> int | None:
 
 
 def _checksum(conn, t: Table, timeout_ms: int) -> str | None:
-    q = sql.SQL("SELECT coalesce(md5(string_agg(md5(ROW({cols})::text), '' ORDER BY {keys})), 'empty') FROM {frm}").format(
-        cols=qcols(t.cols), keys=qcols(t.key_cols), frm=t.from_clause)
+    """Order-independent: a sum of per-row hashes, so no sort and no collation dependence."""
     try:
         with conn.transaction():
             conn.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_ms)))
-            return conn.execute(q).fetchone()[0]
+            return conn.execute(_hash_sql(t)).fetchone()[1]
     except psycopg.errors.QueryCanceled:
         return None
 
 
+def _hash_sql(t: Table) -> sql.Composable:
+    return sql.SQL("SELECT count(*), coalesce(sum(('x' || substr(md5(ROW({cols})::text), 1, 15))::bit(60)::bigint), 0)::text "
+                   "FROM {frm}").format(cols=qcols(t.cols), frm=t.from_clause)
+
+
+def _capture_installed(src, tables: list[Table]) -> bool:
+    return bool(tables) and all(
+        src.execute("SELECT to_regclass(%s) IS NOT NULL", (t.delta_ident.as_string(src),)).fetchone()[0]
+        for t in tables)
+
+
+def _copy_unfinished(dst) -> list[str]:
+    if not dst.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{SCHEMA}.copy_progress",)).fetchone()[0]:
+        return []
+    return [r[0] for r in dst.execute(f"SELECT tbl FROM {SCHEMA}.copy_progress WHERE status <> 'done' ORDER BY 1")]
+
+
+def verify_exact(src_url: str, dst_url: str, tables: list[Table], timeout_s: int = 3600,
+                 replica_role: bool = True) -> dict[str, tuple]:
+    """Hash every table at one consistent point. Returns {fqn: (src_count, src_hash, dst_count, dst_hash)}.
+
+    Holds the apply lock, one source snapshot and ACCESS SHARE locks on every
+    table while it hashes, so a running `chmig sync` pauses and TRUNCATE or DDL
+    waits until it finishes. Writes carry on.
+    """
+    out: dict[str, tuple] = {}
+
+    def check(s, d):
+        for c in (s, d):
+            for q in _SESSION:
+                c.execute(q.replace("SET ", "SET LOCAL ", 1) if c is s else q)
+        s.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(sql.Literal(timeout_s * 1000)))
+        d.execute(sql.SQL("SET statement_timeout = {}").format(sql.Literal(timeout_s * 1000)))
+        for t in tables:
+            a = s.execute(_hash_sql(t)).fetchone()
+            b = d.execute(_hash_sql(t)).fetchone()
+            out[t.fqn] = (a[0], a[1], b[0], b[1])
+
+    ap = Applier(src_url, dst_url, tables, replica_role=replica_role)
+    try:
+        ap.drain()  # most of the backlog first, in normal batches, so the final round is small
+        while True:
+            ap.round(check=check)
+            if not ap.blocked:
+                return out
+    finally:
+        ap.close()
+
+
 def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = False,
-           timeout_s: int = 300) -> int:
-    """Returns 0 when everything matches, 1 for warnings only, 2 for mismatches."""
+           timeout_s: int = 300, live: bool | None = None, replica_role: bool = True) -> int:
+    """Returns 0 when everything matches, 1 for warnings only, 2 for mismatches.
+
+    live: True = exact verify through the capture queue (see verify_exact);
+    False = compare the tables as they are; None = live when capture is installed.
+    """
     worst = 0
     with psycopg.connect(src_url, autocommit=True) as src, psycopg.connect(dst_url, autocommit=True) as dst:
+        for c in (src, dst):
+            for q in _SESSION:
+                c.execute(q)
+        missing = [t for t in tables if not dst.execute(
+            "SELECT to_regclass(%s) IS NOT NULL", (t.ident.as_string(dst),)).fetchone()[0]]
+        for t in missing:
+            log.error("MISSING  %s does not exist on target", t.fqn)
+            worst = 2
+        if live is None:
+            live = _capture_installed(src, tables)
+        unfinished = _copy_unfinished(dst)
+        if live and unfinished:
+            log.error("the initial copy has not finished for %s; run `chmig copy` first", ", ".join(unfinished))
+            return 2
+    if live and not missing:
+        log.info("exact verify: applying the queue and hashing both sides at one snapshot")
+        try:
+            res = verify_exact(src_url, dst_url, tables, timeout_s, replica_role)
+        except psycopg.errors.QueryCanceled:
+            log.warning("TIMEOUT  hashing did not finish in %ss per table", timeout_s)
+            res, worst = {}, max(worst, 1)
         for t in tables:
-            exists = dst.execute("SELECT to_regclass(%s) IS NOT NULL",
-                                 (t.ident.as_string(dst),)).fetchone()[0]
-            if not exists:
-                log.error("MISSING  %s does not exist on target", t.fqn)
+            if t.fqn not in res:
+                continue
+            a, ha, b, hb = res[t.fqn]
+            if a != b:
+                log.error("MISMATCH %s rows source=%s target=%s", t.fqn, a, b)
                 worst = 2
+            elif ha != hb:
+                log.error("MISMATCH %s content differs (%s rows each)", t.fqn, f"{a:,}")
+                worst = 2
+            else:
+                log.info("OK       %s (%s rows, exact)", t.fqn, f"{a:,}")
+    with psycopg.connect(src_url, autocommit=True) as src, psycopg.connect(dst_url, autocommit=True) as dst:
+        for c in (src, dst):
+            for q in _SESSION:
+                c.execute(q)
+        for t in ([] if live else tables):
+            if t in missing:
                 continue
             a, b = _count(src, t, timeout_s * 1000), _count(dst, t, timeout_s * 1000)
             if a is None or b is None:

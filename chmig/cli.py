@@ -209,7 +209,7 @@ def cmd_cutover(args):
     with psycopg.connect(args.target, autocommit=True) as dst:
         target.set_state(dst, "phase", "switched")
     if not args.no_verify:
-        return verify(args.source, args.target, tables, checksum=args.checksum)
+        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role)
     return 0
 
 
@@ -224,9 +224,11 @@ def cmd_revert(args):
 
 
 def cmd_verify(args):
-    with psycopg.connect(args.source, autocommit=True) as src:
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
-    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout)
+        replica_role = bool(target.get_state(dst, "replica_role", True))
+    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout,
+                  live=False if args.static else None, replica_role=replica_role)
 
 
 def cmd_cleanup(args):
@@ -328,9 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("revert", help="restore source writes after a cutover").set_defaults(fn=cmd_revert)
 
-    v = sub.add_parser("verify", help="compare row counts (and optionally checksums)")
-    v.add_argument("--checksum", action="store_true")
-    v.add_argument("--timeout", type=int, default=300)
+    v = sub.add_parser("verify", help="compare source and target; exact while writes continue if capture is installed")
+    v.add_argument("--checksum", action="store_true",
+                   help="also compare content hashes when comparing statically (exact verify always hashes)")
+    v.add_argument("--static", action="store_true",
+                   help="compare the tables as they are instead of through the capture queue "
+                        "(only meaningful once writes have stopped)")
+    v.add_argument("--timeout", type=int, default=300, help="per-table statement timeout, seconds")
     v.set_defaults(fn=cmd_verify)
 
     c = sub.add_parser("cleanup", help="remove triggers and bookkeeping from the source")

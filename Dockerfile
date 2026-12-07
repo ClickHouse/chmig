@@ -8,6 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
  && . /etc/os-release \
  && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update && apt-get install -y --no-install-recommends postgresql-client-18 \
+ # pgbench (for load tests) ships in the server package; take just the binary, it only needs libpq.
+ && cd /tmp && apt-get download postgresql-18 && dpkg-deb -x postgresql-18_*.deb pg \
+ && install -m 755 pg/usr/lib/postgresql/18/bin/pgbench /usr/local/bin/pgbench && rm -rf /tmp/pg /tmp/*.deb \
  && apt-get purge -y curl gnupg && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

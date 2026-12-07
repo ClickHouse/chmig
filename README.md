@@ -96,7 +96,7 @@ chmig copy --workers 4      # chunked copy (parallel, resumable), then parallel 
 chmig sync                  # leave running; applies queued changes continuously
 chmig run                   # or: one long-running worker that does copy + sync and resumes after restarts
 chmig status                # phase, copy progress, queue depth / size
-chmig verify --checksum     # any time; read-only
+chmig verify               # any time; exact even while the source takes writes (pauses sync while it hashes)
 
 # Cutover (put the app in maintenance mode first)
 chmig cutover --role <app_role> [--role <other credential> ...] --checksum

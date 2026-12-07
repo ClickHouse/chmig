@@ -454,7 +454,7 @@ def test_blocked_round_resets_empty_streak(dbs):
     real = ap._round
     script = iter(["empty", "blocked", "empty_then_write"])
 
-    def fake():
+    def fake(check=None):
         step = next(script, "empty")
         if step == "blocked":
             ap.blocked = True
@@ -544,3 +544,26 @@ def test_worker_survives_restart_and_concurrent_cutover(dbs):
     cli.STOP.set()
     w.join(30)
     assert run(*common, "cleanup", "--target-too") == 0
+
+
+def test_exact_verify_while_writes_continue(dbs):
+    """verify is exact under live writes, and still catches a real difference."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    w = Writer(src, other)
+    w.start()
+    try:
+        assert run(*common, "copy") == 0
+        for _ in range(3):
+            assert run(*common, "verify") == 1  # rows exact; only sequences lag until cutover
+    finally:
+        w.stop.set()
+        w.join()
+    assert w.error is None, w.error
+    assert w.ops > 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("SET session_replication_role = replica")
+        d.execute("UPDATE orders SET qty = qty + 1 WHERE id = (SELECT min(id) FROM orders)")
+    assert run(*common, "verify") == 2
+    assert run(*common, "verify", "--static", "--checksum") == 2
