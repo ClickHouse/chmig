@@ -35,20 +35,20 @@ heroku config:set -a my-chmig \
 git push heroku main                                  # builds the Dockerfile (pg_dump 18 included)
 heroku ps:resize worker=standard-2x -a my-chmig
 
-heroku run -a my-chmig chmig preflight                # read-only; fix FAIL items first
-heroku run -a my-chmig chmig setup                    # schema, triggers (or set CHMIG_AUTO_SETUP=true)
+heroku run --type worker -a my-chmig chmig preflight                # read-only; fix FAIL items first
+heroku run --type worker -a my-chmig chmig setup                    # schema, triggers (or set CHMIG_AUTO_SETUP=true)
 heroku ps:scale worker=1 -a my-chmig                  # copy, index rebuild, then continuous sync
 heroku logs --tail -a my-chmig
-heroku run -a my-chmig chmig status
+heroku run --type worker -a my-chmig chmig status
 ```
 
 When `status` shows the queue near empty, put the app in maintenance mode, then:
 
 ```bash
-heroku run -a my-chmig chmig cutover --checksum       # safe to run while the worker is up
+heroku run --type worker -a my-chmig chmig cutover --checksum       # safe to run while the worker is up
 # point the app's DATABASE_URL at the target, test, then:
 heroku ps:scale worker=0 -a my-chmig
-heroku run -a my-chmig chmig cleanup --target-too
+heroku run --type worker -a my-chmig chmig cleanup --target-too
 heroku apps:destroy my-chmig
 ```
 
@@ -56,6 +56,8 @@ There's also an `app.json`, so a "Deploy to Heroku" button works once the repo i
 public (`https://www.heroku.com/deploy?template=<repo-url>`).
 
 Notes:
+* Pass `--type worker` to `heroku run`. `heroku.yml` builds only a worker image, so a plain
+  `heroku run` has no image to start and hangs.
 * Heroku dynos have no fixed outbound IP. If the ClickHouse Postgres service uses an IP
   allowlist, open it for the migration window or run on a VM with a fixed IP.
 * A standard-2x dyno is enough for most databases. chmig streams data and keeps

@@ -145,7 +145,7 @@ def cmd_run(args):
             if not auto_setup:
                 if not waited:
                     log.info("not set up yet: run `chmig preflight` then `chmig setup` "
-                             "(e.g. `heroku run chmig setup`), or set CHMIG_AUTO_SETUP=true")
+                             "(on Heroku: `heroku run --type worker chmig setup`), or set CHMIG_AUTO_SETUP=true")
                     waited = True
                 STOP.wait(15)
                 continue
