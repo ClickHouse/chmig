@@ -210,6 +210,7 @@ class Applier:
             n = self.round()
             total += n
             if self.blocked:
+                idle = 0  # a blocked round saw nothing: it must not count toward the empty streak
                 time.sleep(0.5)
                 continue
             if until_empty:

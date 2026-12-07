@@ -311,6 +311,32 @@ def test_lock_timeout_does_not_end_drain(dbs):
     ap.close()
 
 
+def test_blocked_round_resets_empty_streak(dbs):
+    """until_empty needs two consecutive empty rounds; a lock timeout between
+    them must not count as one."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    ap, _ = _applier(src, dst)
+    real = ap._round
+    script = iter(["empty", "blocked", "empty_then_write"])
+
+    def fake():
+        step = next(script, "empty")
+        if step == "blocked":
+            ap.blocked = True
+            return 0
+        n = real()
+        if step == "empty_then_write":  # commits just after this round's probe
+            with psycopg.connect(src, autocommit=True) as c:
+                c.execute("INSERT INTO scratch VALUES (3000, 3)")
+        return n
+    ap._round = fake
+    ap.drain(until_empty=True)
+    assert (3000, 3) in _scratch(dst)
+    ap.close()
+
+
 def _wait(pred, timeout=60, step=0.3):
     deadline = time.time() + timeout
     while time.time() < deadline:
