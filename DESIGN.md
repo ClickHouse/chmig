@@ -1,4 +1,4 @@
-# Design: Heroku Postgres → ClickHouse managed Postgres
+# Design: migrating Postgres without WAL access
 
 ## The problem
 
@@ -7,7 +7,9 @@ tiers) gives you no replication role, no WAL access and no logical replication
 to external subscribers. The usual minimal-downtime tools (native logical
 replication, PeerDB / Debezium, pgcopydb `--follow`) all need one of those, so
 they're out. What a normal Heroku credential *can* do is own tables, create
-schemas, and create triggers.
+schemas, and create triggers. Other managed hosts and locked-down
+self-hosted servers can end up in the same position, and chmig only needs
+those same rights.
 
 ## The conventional approach: Bucardo
 
@@ -88,7 +90,7 @@ snapshot mode. Reproduce with `bench/compare_tools.sh`.
 | Initial copy | Bucardo `onetimecopy`. A restart re-copies from scratch | Parallel COPY of ctid-range chunks, each in its own short transaction, so **no snapshot pins the source's vacuum horizon** and one large table is split across workers. **Resumable per chunk** |
 | Apply | Bucardo KID | One REPEATABLE READ snapshot per round on the source, taken after `ACCESS SHARE` locks on the tables it reads (so a concurrent TRUNCATE can't make a table look empty), one transaction on the target with `session_replication_role = replica`. Consumes the queue with `DELETE … RETURNING`, so in-flight transactions can't be skipped |
 | Other app credentials | Need privileges on the `bucardo` schema | App roles get INSERT-only access to delta tables. A stray row there just makes the applier re-read that key |
-| Cutover freeze | `REVOKE … ON ALL TABLES IN SCHEMA`; revert re-`GRANT`s everything | Per-table REVOKE that records exactly what each role held, so revert restores the original ACLs. Waits for transactions that began before the freeze, then drains, syncs sequences and verifies |
+| Cutover freeze | `REVOKE … ON ALL TABLES IN SCHEMA`; revert re-`GRANT`s everything | Per-table REVOKE in one transaction behind SHARE locks on every table. The locks wait for every writer already in flight, of any role. The REVOKE records exactly what each role held, so revert restores the original ACLs, and the freeze refuses if a group role or PUBLIC still grants writes. `--fence read-only` (from pg_triggerfish) makes the database read-only for new sessions and ends the app role's sessions. Either way it then drains, syncs sequences and verifies |
 | Trigger install | Can queue behind long queries and block app writes | Short `lock_timeout` with backoff, one table per transaction |
 
 The target matters here: ClickHouse managed Postgres gives the customer a

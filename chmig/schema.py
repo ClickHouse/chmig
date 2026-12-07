@@ -1,4 +1,4 @@
-"""Schema copy (pg_dump --schema-only | psql) from Heroku to the target."""
+"""Schema copy (pg_dump --schema-only | psql) from the source to the target."""
 from __future__ import annotations
 
 import logging

@@ -352,6 +352,49 @@ def test_freeze_refuses_when_a_group_role_still_grants_writes(dbs):
     assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 0
 
 
+def test_read_only_fence_cutover_and_revert(dbs):
+    """The generic fence: database read-only for new sessions, app sessions ended."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    # A session of another role can't be ended without superuser: refuse, and lift the fence.
+    other_app = psycopg.connect(other, autocommit=True)
+    assert run(*common, "cutover", "--fence", "read-only", "--role", "heroku_other") == 2
+    other_app.execute("INSERT INTO scratch VALUES (3999, 4)")  # still writable
+    other_app.close()
+
+    app = psycopg.connect(src, autocommit=True)  # an app session (same role) open across the cutover
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (4000, 4)")  # queued before the fence
+    assert run(*common, "cutover", "--fence", "read-only") in (0, 1)  # 1 = warnings only
+    with pytest.raises(psycopg.OperationalError):
+        app.execute("SELECT 1")  # ended by the fence
+    for url in (src, other):
+        with psycopg.connect(url, autocommit=True) as c, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            c.execute("INSERT INTO scratch VALUES (4001, 4)")
+    assert (4000, 4) in _scratch(dst)
+    assert run(*common, "revert") == 0
+    with psycopg.connect(other, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (4002, 4)")
+
+
+def test_cutover_waits_for_other_roles_writers(dbs):
+    """A transaction of another role that wrote before the freeze and commits
+    after it must still reach the target. Its xact_start is hidden from us."""
+    import threading
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    w = psycopg.connect(other)
+    w.execute("UPDATE kv SET v = '\\xbb' WHERE k = 'k1'")  # wrote, not committed
+    threading.Timer(2.0, w.commit).start()
+    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") in (0, 1)
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT v FROM kv WHERE k = 'k1'").fetchone()[0] == b"\xbb"
+    w.close()
+    assert run(*common, "revert") == 0
+
+
 def _applier(src, dst):
     from chmig.apply import Applier
     from chmig.catalog import discover

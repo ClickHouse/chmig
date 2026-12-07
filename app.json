@@ -1,16 +1,20 @@
 {
-  "name": "chmig: Heroku Postgres to ClickHouse managed Postgres",
-  "description": "Minimal-downtime migration from Heroku Postgres to ClickHouse managed Postgres using trigger-based change capture. Runs as a temporary worker app; delete it after cutover.",
+  "name": "chmig: trigger-based Postgres migration",
+  "description": "Minimal-downtime migration off Heroku Postgres (or any Postgres without WAL access) to ClickHouse managed Postgres or another Postgres, using trigger-based change capture. Runs as a temporary worker app; delete it after cutover.",
   "repository": "https://github.com/ClickHouse/heroku-chpg-migrator",
-  "keywords": ["postgres", "migration", "clickhouse"],
+  "keywords": [
+    "postgres",
+    "migration",
+    "clickhouse"
+  ],
   "stack": "container",
   "env": {
-    "HEROKU_URL": {
-      "description": "Connection URL of the Heroku Postgres PRIMARY to migrate (heroku config:get DATABASE_URL -a your-app). Not a follower.",
+    "SOURCE_URL": {
+      "description": "Connection URL of the source PRIMARY to migrate (on Heroku: heroku config:get DATABASE_URL -a your-app). Not a follower.",
       "required": true
     },
     "TARGET_URL": {
-      "description": "ClickHouse managed Postgres URL using the direct port 5432 (not the PgBouncer pooler), with sslmode=require.",
+      "description": "Target Postgres URL using its direct port (not a pooler), e.g. ClickHouse managed Postgres on 5432 with sslmode=require.",
       "required": true
     },
     "CHMIG_AUTO_SETUP": {
@@ -19,12 +23,15 @@
       "required": false
     },
     "CHMIG_COPY_WORKERS": {
-      "description": "Parallel table streams for the initial copy.",
+      "description": "Parallel chunk streams for the initial copy.",
       "value": "4",
       "required": false
     }
   },
   "formation": {
-    "worker": { "quantity": 1, "size": "standard-2x" }
+    "worker": {
+      "quantity": 1,
+      "size": "standard-2x"
+    }
   }
 }

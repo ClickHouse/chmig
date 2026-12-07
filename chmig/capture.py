@@ -1,4 +1,4 @@
-"""Trigger-based change capture on the Heroku source.
+"""Trigger-based change capture on the source.
 
 Design (see DESIGN.md for the reasoning and benchmarks):
 
@@ -13,7 +13,7 @@ Design (see DESIGN.md for the reasoning and benchmarks):
 * TRUNCATE is captured with a statement trigger into ``_chmig.truncates``.
 * Plain UPDATEs log only new keys; a separate row-level trigger with a WHEN
   clause (evaluated in C, no plpgsql call) logs the old key when a key changes.
-* App roles other than the migrator (extra Heroku credentials) get INSERT-only
+* App roles other than the migrator (e.g. extra Heroku credentials) get INSERT-only
   access to the delta tables, so their writes keep working. A stray insert
   there is harmless: the applier just re-reads that key.
 * Only keys are logged. The applier re-reads the *current* row from the source

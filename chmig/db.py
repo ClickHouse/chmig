@@ -27,6 +27,20 @@ def qcols(cols, prefix: str | None = None) -> sql.Composable:
     return sql.SQL(", ").join(sql.Identifier(c) for c in cols)
 
 
+def writable(url: str) -> str:
+    """The source URL with default_transaction_read_only=off added, so chmig's
+    own sessions keep working after a read-only cutover fence (the queue and
+    bookkeeping live on the source, and revert must lift the fence)."""
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    try:
+        opts = conninfo_to_dict(url).get("options") or ""
+    except psycopg.ProgrammingError:
+        return url  # not a valid conninfo: let connect() report it
+    if "default_transaction_read_only" in opts:
+        return url
+    return make_conninfo(url, options=(opts + " -c default_transaction_read_only=off").strip())
+
+
 def server_version_num(conn) -> int:
     return int(conn.execute("SHOW server_version_num").fetchone()[0])
 

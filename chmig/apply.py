@@ -24,7 +24,7 @@ import psycopg
 from psycopg import sql
 
 from .catalog import Table
-from .db import SCHEMA, qcols, stream_copy
+from .db import SCHEMA, qcols, stream_copy, writable
 
 log = logging.getLogger("chmig")
 
@@ -262,5 +262,6 @@ class Applier:
                     c.close()
             except Exception:
                 pass
-        self.src = psycopg.connect(self._src_url, autocommit=True, application_name="chmig-apply")
+        # Writable even after a read-only cutover fence: the applier consumes the queue on the source.
+        self.src = psycopg.connect(writable(self._src_url), autocommit=True, application_name="chmig-apply")
         self.dst = psycopg.connect(self._dst_url, autocommit=True, application_name="chmig-apply")
