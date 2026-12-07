@@ -3,10 +3,9 @@
 chmig is a minimal-downtime migration tool for Heroku Postgres. Heroku's
 classic tiers expose neither WAL nor logical replication, so chmig captures
 changes with **triggers**, copies the data from a consistent snapshot, and
-keeps the target in sync until a short, write-frozen cutover. The approach is
-modeled on an earlier trigger-based Heroku migrator
-but rebuilt around lighter statement-level capture. See [DESIGN.md](DESIGN.md)
-for how it differs, the overhead benchmarks, and the alternatives (Heroku
+keeps the target in sync until a short, write-frozen cutover. Compared with
+Bucardo-based migration, it uses lighter statement-level capture and needs no
+local database. See [DESIGN.md](DESIGN.md) for how it differs, the overhead benchmarks, and the alternatives (Heroku
 Postgres Advanced supports native logical replication; use that when you can).
 
 ## Install
