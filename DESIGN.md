@@ -124,7 +124,8 @@ slices inside its one snapshot. A single unbounded batch of a few million keys
 made the planner pick a merge join that walked the whole key index, which took
 35 minutes on a 250M-row table. Apply rounds also turn merge joins off. On that
 37 GB test the verify held its snapshot and the apply lock for over an hour, and
-the queue grew by several million keys meanwhile. Run it when that is
+the queue grew by about 1M distinct keys (3M queued rows) meanwhile, because
+apply waits for verify. Run it when that is
 acceptable, or use `--static` once writes have stopped. `--static` compares the tables as they are,
 which is only right once writes have stopped.
 
@@ -181,7 +182,7 @@ The FDE is right that triggers don't scale without limit. Specifically:
 2. **The queue tables bloat.** They're insert-then-delete. We set aggressive
    per-table autovacuum thresholds, but a sustained backlog still costs disk
    and I/O on Heroku. *Mitigate:* run `chmig sync` continuously once the copy
-   is done, and watch `chmig status` (`queued_keys_total`, `queue_size_mb`).
+   is done, and watch `chmig status` (`queued_keys_total`, `queue_size_mb`). Status reads at most 1M queued rows per table; past that, `queued_counts_are_lower_bounds` is true and the real key count may be much larger.
 3. **Applier throughput is the ceiling.** If the source's sustained change rate
    is higher than what one applier can push across the network, lag grows
    without bound. *Next steps if needed:* parallel per-table appliers, and

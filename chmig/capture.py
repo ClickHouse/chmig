@@ -213,15 +213,22 @@ def remove(src) -> None:
     log.info("removed capture triggers and %s schema from source", SCHEMA)
 
 
-def pending(src, tables: list[Table], cap: int = 1_000_000) -> dict[str, int]:
-    """Queued (not yet applied) keys per table, capped so status stays cheap."""
+def pending(src, tables: list[Table], cap: int = 1_000_000) -> dict[str, tuple[int, int, bool]]:
+    """Per table: (queued rows, distinct keys among them, capped), reading at most `cap` rows so status stays cheap.
+
+    Rows overstate the work: every change queues a row, and a hot row changed a
+    thousand times is still one key to apply. When `capped` is true both counts
+    are lower bounds: the keys were counted in an arbitrary sample of `cap` rows,
+    which a hot key can fill, so the real number of keys may be far larger.
+    """
     out = {}
     for t in tables:
-        n = src.execute(sql.SQL("SELECT count(*) FROM (SELECT 1 FROM {} LIMIT {}) s").format(
-            t.delta_ident, sql.Literal(cap))).fetchone()[0]
+        n, k = src.execute(sql.SQL(
+            "SELECT count(*), count(DISTINCT ({k})) FROM (SELECT {k} FROM {d} LIMIT {cap}) s").format(
+            k=_key_list(t), d=t.delta_ident, cap=sql.Literal(cap))).fetchone()
         if n:
-            out[t.fqn] = n
+            out[t.fqn] = (n, k, n >= cap)
     n = src.execute(f"SELECT count(*) FROM {SCHEMA}.truncates").fetchone()[0]
     if n:
-        out["(truncates)"] = n
+        out["(truncates)"] = (n, n, False)
     return out

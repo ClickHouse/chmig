@@ -96,7 +96,10 @@ class Applier:
             "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
             "RETURNING {k}) SELECT DISTINCT {k} FROM q"
         ).format(b=batch, delta=t.delta_ident, k=qcols(t.key_cols), n=sql.Literal(limit)))
-        if n >= limit:
+        # Saturated = more is queued for this table. Not n >= limit: n counts
+        # DISTINCT keys, and a batch of `limit` queued rows dedupes below `limit`
+        # (hot rows always do), which made drain() stop with most of the queue left.
+        if n > 0 and self.src.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(t.delta_ident)).fetchone()[0]:
             self.saturated = True
         if n > 0:
             self._fill(t, batch)
