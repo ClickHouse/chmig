@@ -222,7 +222,8 @@ class Applier:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
             # Key lookups: a merge join would walk the whole key index; nested loop or hash join only.
-            s.execute("SET LOCAL enable_mergejoin = off")
+            for c in (s, d):  # source lookups and the target's DELETE ... USING alike
+                c.execute("SET LOCAL enable_mergejoin = off")
             applied = 0
             # Always consume TRUNCATE markers inside the snapshot, not only when
             # the probe saw one: a TRUNCATE that committed between the probe and
