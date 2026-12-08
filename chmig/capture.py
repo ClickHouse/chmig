@@ -107,9 +107,11 @@ def _ddl_for(src, t: Table) -> None:
     if t.kind == "p":
         new_vals = sql.SQL(", ").join(sql.SQL("NEW.{}").format(sql.Identifier(c)) for c in t.key_cols)
         old_vals = sql.SQL(", ").join(sql.SQL("OLD.{}").format(sql.Identifier(c)) for c in t.key_cols)
+        # OLD is NULL on INSERT: without the TG_OP = 'UPDATE' guard every insert
+        # also queued an all-NULL key (harmless, but it doubled the queue).
         body = sql.SQL(
             "IF TG_OP <> 'DELETE' THEN INSERT INTO {d} ({k}) VALUES ({nv}); END IF; "
-            "IF TG_OP = 'DELETE' OR (ROW({ov}) IS DISTINCT FROM ROW({nv})) THEN "
+            "IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND ROW({ov}) IS DISTINCT FROM ROW({nv})) THEN "
             "INSERT INTO {d} ({k}) VALUES ({ov}); END IF;"
         ).format(d=d, k=keys, nv=new_vals, ov=old_vals)
         _create_function(src, _fn(t, "r"), body)

@@ -711,3 +711,33 @@ def test_exact_round_applies_backlog_larger_than_batch_in_slices(dbs):
         ap.close()
     assert seen["q"] == 0  # the whole backlog was taken inside the round
     assert run(*common, "verify", "--static", "--checksum") in (0, 1)
+
+
+def test_exact_round_slices_handle_a_unique_value_moving_between_rows(dbs):
+    """Two customers swap emails; in 1-key slices the round must still apply both together."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src) as c:
+        a, b = [r[0] for r in c.execute("SELECT id FROM customers ORDER BY id LIMIT 2")]
+        ea, eb = [c.execute("SELECT email FROM customers WHERE id = %s", (i,)).fetchone()[0] for i in (a, b)]
+        c.execute("UPDATE customers SET email = 'tmp-swap' WHERE id = %s", (a,))
+        c.execute("UPDATE customers SET email = %s WHERE id = %s", (ea, b))
+        c.execute("UPDATE customers SET email = %s WHERE id = %s", (eb, a))
+    ap, _ = _applier(src, dst)
+    ap.batch = 1
+    try:
+        assert ap.round(check=lambda s, d: None) >= 2
+    finally:
+        ap.close()
+    assert run(*common, "verify", "--static", "--checksum") in (0, 1)
+
+
+def test_partitioned_insert_queues_no_null_key(dbs):
+    src, dst, _ = dbs
+    assert run("--source", src, "--target", dst, "setup") == 0
+    from chmig.catalog import discover
+    with psycopg.connect(src, autocommit=True) as c:
+        t = [x for x in discover(c) if x.name == "events"][0]
+        c.execute("INSERT INTO events VALUES (999001, DATE '2026-03-01', 'x')")
+        assert c.execute(f"SELECT count(*) FROM {t.delta_ident.as_string(c)} WHERE id IS NULL").fetchone()[0] == 0
