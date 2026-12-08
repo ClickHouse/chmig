@@ -124,7 +124,8 @@ slices inside its one snapshot. A single unbounded batch of a few million keys
 made the planner pick a merge join that walked the whole key index, which took
 35 minutes on a 250M-row table. Apply rounds also turn merge joins off. On that
 37 GB test the verify held its snapshot and the apply lock for over an hour, and
-the queue grew by several million keys meanwhile. Run it when that is
+the queue grew by about 1M distinct keys (3M queued rows) meanwhile, because
+apply waits for verify. Run it when that is
 acceptable, or use `--static` once writes have stopped. `--static` compares the tables as they are,
 which is only right once writes have stopped.
 

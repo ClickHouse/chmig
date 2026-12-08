@@ -199,8 +199,18 @@ def sync_sequences(src, dst, schemas: list[str]) -> int:
 def cutover(src_url: str, dst_url: str, tables: list[Table], roles: list[str] | None,
             replica_role: bool, wait_timeout: float = 120, fence: str = "revoke") -> None:
     with psycopg.connect(src_url, autocommit=True) as src, psycopg.connect(dst_url, autocommit=True) as dst:
-        backlog = sum(pending(src, tables).values())
-        log.info("backlog before freeze: %s keys", f"{backlog:,}")
+        # Drain while writes continue, so the frozen window only has to cover the
+        # changes made since. (A backlog left by a long verify or a paused sync
+        # once made the frozen drain take minutes.)
+        ap = Applier(src_url, dst_url, tables, replica_role=replica_role)
+        try:
+            t_pre = time.time()
+            n_pre = ap.drain()
+        finally:
+            ap.close()
+        backlog = sum(k for _, k in pending(src, tables).values())
+        log.info("pre-freeze drain applied %s keys in %.1fs; %s keys queued at the freeze",
+                 f"{n_pre:,}", time.time() - t_pre, f"{backlog:,}")
         t0 = time.time()
         # The server's clock, not ours: a migrator clock behind the server's
         # would skip transactions that started just before the freeze.
