@@ -119,7 +119,13 @@ the comparison is exact under live traffic. The hash is a sum of per-row md5s
 (from pg_triggerfish), so it needs no sort and does not depend on collation. Both
 sessions use the same TimeZone, DateStyle, float and bytea settings so values
 print the same way. While it hashes, `chmig sync` waits and TRUNCATE or DDL on the
-source waits; ordinary writes do not. `--static` compares the tables as they are,
+source waits; ordinary writes do not. The final round applies the queue in batch-sized
+slices inside its one snapshot. A single unbounded batch of a few million keys
+made the planner pick a merge join that walked the whole key index, which took
+35 minutes on a 250M-row table. Apply rounds also turn merge joins off. On that
+37 GB test the verify held its snapshot and the apply lock for over an hour, and
+the queue grew by several million keys meanwhile. Run it when that is
+acceptable, or use `--static` once writes have stopped. `--static` compares the tables as they are,
 which is only right once writes have stopped.
 
 ## What chmig changes, and why

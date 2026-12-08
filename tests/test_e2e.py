@@ -692,3 +692,22 @@ def test_index_vs_heap_uses_the_key_index(dbs):
         t = [x for x in discover(c) if x.name == "pk_two"][0]
         res = index_vs_heap(c, t)
     assert len(res) == 1 and res[0][1] == 1000 and res[0][2] in (1000, None), res
+
+
+def test_exact_round_applies_backlog_larger_than_batch_in_slices(dbs):
+    """The verify round takes every queued key, in batch-sized slices within one snapshot."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE customers SET name = name || '!' WHERE id <= 500")
+    ap, by = _applier(src, dst)
+    ap.batch = 37  # many slices
+    seen = {}
+    try:
+        ap.round(check=lambda s, d: seen.update(
+            q=s.execute(f"SELECT count(*) FROM {by['public.customers'].delta_ident.as_string(s)}").fetchone()[0]))
+    finally:
+        ap.close()
+    assert seen["q"] == 0  # the whole backlog was taken inside the round
+    assert run(*common, "verify", "--static", "--checksum") in (0, 1)

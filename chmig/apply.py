@@ -89,7 +89,7 @@ class Applier:
             found.update(r[0] for r in self.src.execute(q).fetchall())
         return found
 
-    def _apply_table(self, t: Table, limit: int | None) -> int:
+    def _apply_table(self, t: Table, limit: int, drop: bool = False) -> int:
         s, d = self.src, self.dst
         # Per-table temp names (dropped at commit) avoid explicit DROPs, and the
         # CREATE ... AS row count avoids a separate count(*): fewer round trips.
@@ -116,6 +116,9 @@ class Applier:
             sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN {b} b ON {eq}) TO STDOUT").format(
                 cols=qcols(t.cols, "t"), frm=t.from_clause, b=batch, eq=_key_eq(t, "t", "b")),
             d.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
+        if drop:  # another slice follows in this transaction, under the same temp name
+            for c in (s, d):
+                c.execute(sql.SQL("DROP TABLE {}").format(batch))
         return n
 
     def round(self, check=None) -> int:
@@ -179,6 +182,8 @@ class Applier:
         try:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
+            # Key lookups: a merge join would walk the whole key index; nested loop or hash join only.
+            s.execute("SET LOCAL enable_mergejoin = off")
             applied = 0
             # Always consume TRUNCATE markers inside the snapshot, not only when
             # the probe saw one: a TRUNCATE that committed between the probe and
@@ -194,7 +199,15 @@ class Applier:
                         applied += 1
             for t in self.tables:
                 if t.oid in pending:
-                    applied += self._apply_table(t, None if check else self.batch)
+                    if not check:
+                        applied += self._apply_table(t, self.batch)
+                        continue
+                    # Every queued key, in batch-sized slices inside this one snapshot: one
+                    # unbounded batch of millions of keys gets a merge join that walks the
+                    # whole key index (35 min on 250M rows). Each slice's DELETE sees the
+                    # previous slices' deletes, so the loop ends when the queue is empty.
+                    while (n := self._apply_table(t, self.batch, drop=True)):
+                        applied += n
             d.execute("COMMIT")
             if check:
                 check(s, d)
