@@ -741,3 +741,23 @@ def test_partitioned_insert_queues_no_null_key(dbs):
         t = [x for x in discover(c) if x.name == "events"][0]
         c.execute("INSERT INTO events VALUES (999001, DATE '2026-03-01', 'x')")
         assert c.execute(f"SELECT count(*) FROM {t.delta_ident.as_string(c)} WHERE id IS NULL").fetchone()[0] == 0
+
+
+def test_drain_once_empties_a_queue_of_hot_keys(dbs):
+    """Many changes to few rows: each batch dedupes below the batch size, and drain must not stop early."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        for _ in range(30):
+            c.execute("UPDATE customers SET name = name WHERE id <= 5")  # 150 queued rows, 5 keys
+        c.execute("UPDATE customers SET name = name WHERE id > 5")
+    ap, by = _applier(src, dst)
+    ap.batch = 20  # each batch: 20 rows, at most 20 but often fewer distinct keys
+    try:
+        ap.drain()
+        with psycopg.connect(src, autocommit=True) as c:
+            left = c.execute(f"SELECT count(*) FROM {by['public.customers'].delta_ident.as_string(c)}").fetchone()[0]
+    finally:
+        ap.close()
+    assert left == 0

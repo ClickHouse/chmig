@@ -122,7 +122,7 @@ def cmd_sync(args):
     try:
         if args.once:
             n = ap.drain()
-            log.info("applied %s changes; queue empty", f"{n:,}")
+            log.info("applied %s keys; caught up", f"{n:,}")
         else:
             log.info("applying changes continuously (Ctrl-C to stop; the queue keeps filling safely)")
             try:
