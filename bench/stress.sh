@@ -43,7 +43,8 @@ res "with_capture $(tps $SECS)"
 step drain_after_oltp chmig sync --once
 
 # Continuous sync under OLTP: how far does the queue fall behind?
-chmig sync >$LOG/sync 2>&1 & SYNC=$!
+# exec, not the chmig() wrapper: backgrounding a function makes $! a subshell, and SIGTERM to it would orphan the sync
+( exec chmig $EX sync >$LOG/sync 2>&1 ) & SYNC=$!
 pgbench -n -c $CLIENTS -j 4 -T $SECS -P 30 "$S" >$LOG/pgb_sync 2>&1 & PGB=$!
 maxq=0; while kill -0 $PGB 2>/dev/null; do sleep 10
   q=$(sq "select coalesce(sum(n_live_tup),0) from pg_stat_user_tables where schemaname='_chmig' and relname like 'd\_%'")
