@@ -89,33 +89,78 @@ class Applier:
             found.update(r[0] for r in self.src.execute(q).fetchall())
         return found
 
-    def _apply_table(self, t: Table) -> int:
-        s, d = self.src, self.dst
-        # Per-table temp names (dropped at commit) avoid explicit DROPs, and the
-        # CREATE ... AS row count avoids a separate count(*): fewer round trips.
+    def _apply_table(self, t: Table, limit: int) -> int:
         batch = sql.Identifier(f"chmig_b_{t.oid}")
-        cur = s.execute(sql.SQL(
+        n = self._take(t, batch, sql.SQL(
             "CREATE TEMP TABLE {b} ON COMMIT DROP AS "
             "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
             "RETURNING {k}) SELECT DISTINCT {k} FROM q"
-        ).format(b=batch, delta=t.delta_ident, n=sql.Literal(self.batch), k=qcols(t.key_cols)))
-        n = cur.rowcount
-        if n >= self.batch:
+        ).format(b=batch, delta=t.delta_ident, k=qcols(t.key_cols), n=sql.Literal(limit)))
+        if n >= limit:
             self.saturated = True
-        if n <= 0:
-            return 0
+        if n > 0:
+            self._fill(t, batch)
+        return max(n, 0)
+
+    def _apply_table_all(self, t: Table) -> int:
+        """Every queued key, for the exact-verify round, in batch-sized slices.
+
+        One unbounded batch of millions of keys gets a merge join that walks the
+        whole key index (35 min on 250M rows), so keys are taken and looked up a
+        slice at a time. All slices are deleted on the target before any row is
+        inserted, as one batch would be, so a unique value that moved between two
+        queued rows cannot collide. A key queued twice lands in one slice only.
+        """
+        s = self.src
+        seen = sql.Identifier(f"chmig_a_{t.oid}")
+        s.execute(sql.SQL("CREATE TEMP TABLE {} ({}, PRIMARY KEY ({})) ON COMMIT DROP").format(
+            seen, _key_defs(t), qcols(t.key_cols)))
+        slices, total = [], 0
+        while True:
+            batch = sql.Identifier(f"chmig_b_{t.oid}_{len(slices)}")
+            total += max(self._take(t, batch, sql.SQL(
+                "CREATE TEMP TABLE {b} ON COMMIT DROP AS "
+                "WITH q AS (DELETE FROM {delta} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {delta} LIMIT {n})) "
+                "RETURNING {k}), "
+                "fresh AS (INSERT INTO {seen} SELECT DISTINCT {k} FROM q WHERE {nn} ON CONFLICT DO NOTHING RETURNING {k}) "
+                "SELECT {k} FROM fresh"
+            ).format(b=batch, delta=t.delta_ident, k=qcols(t.key_cols), n=sql.Literal(self.batch), seen=seen,
+                # A NULL can't be a key of any row (stray queue entry); the PK of {seen} rejects it.
+                nn=sql.SQL(" AND ").join(sql.SQL("{} IS NOT NULL").format(sql.Identifier(c)) for c in t.key_cols))), 0)
+            slices.append(batch)
+            # Our own DELETEs are visible to us: stop once this snapshot's queue is empty.
+            if not s.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(t.delta_ident)).fetchone()[0]:
+                break
+        for batch in slices:
+            self._fill(t, batch)
+        return total
+
+    def _take(self, t: Table, batch, create: sql.Composable) -> int:
+        """Run `create` (makes source temp table `batch` of keys), copy those keys to
+        the target and delete them there. Returns the number of keys."""
+        s, d = self.src, self.dst
+        # Temp tables are dropped at commit, and the CREATE ... AS row count
+        # avoids a separate count(*): fewer round trips.
+        n = s.execute(create).rowcount
         d.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(batch, _key_defs(t)))
-        stream_copy(s.cursor(), sql.SQL("COPY {} TO STDOUT").format(batch),
-                    d.cursor(), sql.SQL("COPY {} FROM STDIN").format(batch))
-        d.execute(sql.SQL("DELETE FROM {} t USING {} b WHERE {}").format(t.ident, batch, _key_eq(t, "t", "b")))
-        stream_copy(
-            s.cursor(),
-            sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN {b} b ON {eq}) TO STDOUT").format(
-                cols=qcols(t.cols, "t"), frm=t.from_clause, b=batch, eq=_key_eq(t, "t", "b")),
-            d.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
+        if n > 0:
+            stream_copy(s.cursor(), sql.SQL("COPY {} TO STDOUT").format(batch),
+                        d.cursor(), sql.SQL("COPY {} FROM STDIN").format(batch))
+            d.execute(sql.SQL("DELETE FROM {} t USING {} b WHERE {}").format(t.ident, batch, _key_eq(t, "t", "b")))
         return n
 
-    def round(self) -> int:
+    def _fill(self, t: Table, batch) -> None:
+        """Copy the current source rows for the keys in `batch` to the target."""
+        # A source key held by two heap rows reaches the target as one row: the
+        # planner knows the key is unique and stops at the first match. Apply
+        # cannot see that corruption; check-keys (before setup) and verify can.
+        stream_copy(
+            self.src.cursor(),
+            sql.SQL("COPY (SELECT {cols} FROM {frm} t JOIN {b} b ON {eq}) TO STDOUT").format(
+                cols=qcols(t.cols, "t"), frm=t.from_clause, b=batch, eq=_key_eq(t, "t", "b")),
+            self.dst.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
+
+    def round(self, check=None) -> int:
         """Apply one round across all tables. Returns keys applied.
 
         Rounds are serialized across processes with a session advisory lock on
@@ -126,18 +171,24 @@ class Applier:
         """
         self.src.execute("SELECT pg_advisory_lock(%s)", (APPLY_LOCK,))
         try:
-            return self._round()
+            return self._round(check)
         finally:
             try:
                 self.src.execute("SELECT pg_advisory_unlock(%s)", (APPLY_LOCK,))
             except psycopg.Error:
                 pass  # connection gone; the server released the lock with it
 
-    def _round(self) -> int:
+    def _round(self, check=None) -> int:
+        """check: if given, a callable(src, dst) run after the target commits but
+        while the source transaction (its snapshot and locks) is still open.
+        Such a round applies every queued key, with no batch limit, and locks
+        every table, so the source as of the snapshot and the target right then
+        must hold exactly the same rows. This is what exact verify uses.
+        """
         s, d = self.src, self.dst
         self.saturated = False
         self.blocked = False
-        pending = self._pending()
+        pending = {t.oid for t in self.tables} | {0} if check else self._pending()
         if not pending:
             self.rounds_idle += 1
             return 0
@@ -170,6 +221,9 @@ class Applier:
         try:
             if self.replica_role:
                 d.execute("SET LOCAL session_replication_role = replica")
+            # Key lookups: a merge join would walk the whole key index; nested loop or hash join only.
+            for c in (s, d):  # source lookups and the target's DELETE ... USING alike
+                c.execute("SET LOCAL enable_mergejoin = off")
             applied = 0
             # Always consume TRUNCATE markers inside the snapshot, not only when
             # the probe saw one: a TRUNCATE that committed between the probe and
@@ -185,8 +239,10 @@ class Applier:
                         applied += 1
             for t in self.tables:
                 if t.oid in pending:
-                    applied += self._apply_table(t)
+                    applied += self._apply_table_all(t) if check else self._apply_table(t, self.batch)
             d.execute("COMMIT")
+            if check:
+                check(s, d)
             s.execute("COMMIT")
         except BaseException:
             for c in (d, s):

@@ -17,6 +17,7 @@ from .catalog import discover, schemas_of
 from .copy import initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
+from .keycheck import EXIT_KEY_CORRUPTION, KeyCorruption, check_keys
 from .verify import verify
 
 log = logging.getLogger("chmig")
@@ -66,6 +67,12 @@ def cmd_setup(args):
             target.defer_indexes(dst, tables)
             target.set_state(dst, "indexes_deferred", True)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
+    if not started and not args.skip_key_check:
+        if check_keys(args.source, tables, use_amcheck=not args.no_amcheck):
+            log.error("setup stopped: primary keys on the source are corrupt (see above). Nothing was "
+                      "installed on the source. Fix them, or pass --skip-key-check to migrate anyway "
+                      "(verify will then report the affected tables as mismatched)")
+            return EXIT_KEY_CORRUPTION
     capture.install(args.source, tables, lock_timeout=args.lock_timeout)
     if started:
         log.info("setup re-run: capture re-checked on %d tables; phase stays %s", len(tables), phase)
@@ -132,6 +139,14 @@ def _phase(args):
         return target.get_state(dst, "phase")
 
 
+def _park(why: str) -> int:
+    """Stop working but keep the process alive: a restart loop would rescan the source every minute."""
+    log.error("%s. The worker is parked and will not retry; fix the keys on the source (see above), "
+              "then restart it.", why)
+    STOP.wait()
+    return EXIT_KEY_CORRUPTION
+
+
 def cmd_run(args):
     """Long-running worker (Heroku `worker` dyno, systemd, docker run -d).
 
@@ -151,11 +166,19 @@ def cmd_run(args):
                     waited = True
                 STOP.wait(15)
                 continue
-            if cmd_setup(args) != 0:
+            rc = cmd_setup(args)
+            if rc == EXIT_KEY_CORRUPTION:
+                return _park("setup found corrupt primary keys on the source")
+            if rc != 0:
                 log.error("setup failed; retrying in 60s (fix the reported problem meanwhile)")
                 STOP.wait(60)
         elif phase in ("ready_to_copy", "copying"):
-            if cmd_copy(args) == 2:
+            try:
+                rc = cmd_copy(args)
+            except KeyCorruption as e:
+                log.error("%s", e)
+                return _park("the copy found two source rows with one primary key")
+            if rc == 2:
                 log.error("copy incomplete; retrying failed tables in 60s")
                 STOP.wait(60)
         elif phase == "rebuilding_indexes":
@@ -168,7 +191,11 @@ def cmd_run(args):
             # Keep syncing after cutover too: it is a no-op once the source is
             # frozen, and it keeps the target current if the cutover is reverted.
             args.once = False
-            cmd_sync(args)
+            try:
+                cmd_sync(args)
+            except KeyCorruption as e:
+                log.error("%s", e)
+                return _park("applying changes found two source rows with one primary key")
         else:
             log.info("phase %s: nothing for the worker to do", phase)
             STOP.wait(60)
@@ -209,7 +236,7 @@ def cmd_cutover(args):
     with psycopg.connect(args.target, autocommit=True) as dst:
         target.set_state(dst, "phase", "switched")
     if not args.no_verify:
-        return verify(args.source, args.target, tables, checksum=args.checksum)
+        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role)
     return 0
 
 
@@ -223,10 +250,18 @@ def cmd_revert(args):
     return 0
 
 
-def cmd_verify(args):
+def cmd_check_keys(args):
     with psycopg.connect(args.source, autocommit=True) as src:
+        tables = discover(src, args.schema, args.exclude_table)
+    return EXIT_KEY_CORRUPTION if check_keys(args.source, tables, use_amcheck=not args.no_amcheck) else 0
+
+
+def cmd_verify(args):
+    with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
-    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout)
+        replica_role = bool(target.get_state(dst, "replica_role", True))
+    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout,
+                  live=False if args.static else None, replica_role=replica_role)
 
 
 def cmd_cleanup(args):
@@ -281,6 +316,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--save-schema", metavar="FILE")
     s.add_argument("--lock-timeout", default="3s")
     s.add_argument("--force", action="store_true", help="continue despite preflight failures")
+    s.add_argument("--skip-key-check", action="store_true",
+                   help="skip the primary key integrity check (amcheck + heap duplicate scan) before capture")
+    s.add_argument("--no-amcheck", action="store_true", help="key check: heap duplicate scan only")
     s.set_defaults(fn=cmd_setup)
 
     for name, fn, hlp in (("copy", cmd_copy, "initial parallel copy, then index rebuild"),
@@ -310,6 +348,10 @@ def build_parser() -> argparse.ArgumentParser:
     _copy_args(r, os.environ)
     r.add_argument("--batch", type=int, default=20000)
     r.add_argument("--interval", type=float, default=1.0)
+    r.add_argument("--skip-key-check", action="store_true",
+                   default=os.environ.get("CHMIG_SKIP_KEY_CHECK", "").lower() in ("1", "true", "yes"))
+    r.add_argument("--no-amcheck", action="store_true",
+                   default=os.environ.get("CHMIG_NO_AMCHECK", "").lower() in ("1", "true", "yes"))
     r.set_defaults(fn=cmd_run, skip_schema=False, no_defer_indexes=False, save_schema=None, once=False)
 
     sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
@@ -328,9 +370,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("revert", help="restore source writes after a cutover").set_defaults(fn=cmd_revert)
 
-    v = sub.add_parser("verify", help="compare row counts (and optionally checksums)")
-    v.add_argument("--checksum", action="store_true")
-    v.add_argument("--timeout", type=int, default=300)
+    k = sub.add_parser("check-keys", help="check source primary keys for corruption (amcheck + heap duplicate "
+                                          "scan); read-only apart from creating and dropping amcheck if allowed")
+    k.add_argument("--no-amcheck", action="store_true")
+    k.set_defaults(fn=cmd_check_keys)
+
+    v = sub.add_parser("verify", help="compare source and target; exact while writes continue if capture is installed")
+    v.add_argument("--checksum", action="store_true",
+                   help="also compare content hashes when comparing statically (exact verify always hashes)")
+    v.add_argument("--static", action="store_true",
+                   help="compare the tables as they are instead of through the capture queue "
+                        "(only meaningful once writes have stopped)")
+    v.add_argument("--timeout", type=int, default=300, help="per-table statement timeout, seconds")
     v.set_defaults(fn=cmd_verify)
 
     c = sub.add_parser("cleanup", help="remove triggers and bookkeeping from the source")
@@ -385,6 +436,9 @@ def main(argv=None) -> int:
     args.source = writable(args.source)
     try:
         return args.fn(args) or 0
+    except KeyCorruption as e:
+        log.error("%s", e)
+        return EXIT_KEY_CORRUPTION
     except Exception as e:
         log.error("%s", e)
         if args.verbose:

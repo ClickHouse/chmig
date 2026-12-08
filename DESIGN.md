@@ -79,6 +79,55 @@ writing with 4 clients during the copy:
 With an idle source, the chunked copy took 70 s, against 79 s for the
 snapshot mode. Reproduce with `bench/compare_tools.sh`.
 
+## Primary key corruption on the source
+
+Old Postgres releases, and collation changes under text keys, have left some
+Heroku databases with corrupt primary key indexes: two heap rows with one key,
+or heap rows the index does not point to. Left alone, the chunked copy's dedup
+path would keep one of two duplicates without saying so, and apply, which looks
+rows up through the index, would delete a row the index misses. So:
+
+- `setup` first runs `chmig check-keys` and stops, with nothing installed, if
+  it finds a problem. It runs amcheck's `bt_index_check(heapallindexed => true)`
+  on every primary key and unique index in scope, with `checkunique` on amcheck
+  1.4+ (PG 17+), creating and dropping the extension if the role may. It also
+  scans the heap for duplicate keys with index scans off, unless amcheck already
+  checked uniqueness. When amcheck can't run, it also compares the heap row
+  count with the count reached through the key index, in one snapshot, which
+  catches rows the index misses. On Heroku the role can create amcheck but may
+  not execute its functions, so this amcheck-free path is the one that runs
+  there. `--skip-key-check` overrides.
+- A key problem exits with code 3. `chmig run` then parks: it logs the reason
+  and waits for a restart instead of rescanning the source every minute.
+- Apply can't see a duplicate key. The planner treats the key as unique and
+  joins to the first matching row, so one of the duplicates reaches the target.
+- A consistent-snapshot copy treats a duplicate key as corruption and fails,
+  since rows cannot move under one snapshot.
+- Every verify reads the source heap with index scans off, so duplicates or rows
+  the index misses show up as a mismatch on that table.
+
+The fix belongs on the source: decide which duplicate is right, delete the
+others, then REINDEX.
+
+## Exact verify while writes continue
+
+`chmig verify` takes the apply lock, applies one last round with no batch limit
+while holding ACCESS SHARE locks on every table, commits the target, and then,
+before it commits the source, hashes each table twice: on the source inside that
+round's snapshot, and on the target. Both sides then describe the same moment, so
+the comparison is exact under live traffic. The hash is a sum of per-row md5s
+(from pg_triggerfish), so it needs no sort and does not depend on collation. Both
+sessions use the same TimeZone, DateStyle, float and bytea settings so values
+print the same way. While it hashes, `chmig sync` waits and TRUNCATE or DDL on the
+source waits; ordinary writes do not. The final round applies the queue in batch-sized
+slices inside its one snapshot. A single unbounded batch of a few million keys
+made the planner pick a merge join that walked the whole key index, which took
+35 minutes on a 250M-row table. Apply rounds also turn merge joins off. On that
+37 GB test the verify held its snapshot and the apply lock for over an hour, and
+the queue grew by several million keys meanwhile. Run it when that is
+acceptable, or use `--static` once writes have stopped. `--static` compares the tables as they are,
+which is only right once writes have stopped.
+
 ## What chmig changes, and why
 
 | | Bucardo-based | chmig |

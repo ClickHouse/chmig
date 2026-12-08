@@ -454,7 +454,7 @@ def test_blocked_round_resets_empty_streak(dbs):
     real = ap._round
     script = iter(["empty", "blocked", "empty_then_write"])
 
-    def fake():
+    def fake(check=None):
         step = next(script, "empty")
         if step == "blocked":
             ap.blocked = True
@@ -544,3 +544,200 @@ def test_worker_survives_restart_and_concurrent_cutover(dbs):
     cli.STOP.set()
     w.join(30)
     assert run(*common, "cleanup", "--target-too") == 0
+
+
+def test_exact_verify_while_writes_continue(dbs):
+    """verify is exact under live writes, and still catches a real difference."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    w = Writer(src, other)
+    w.start()
+    try:
+        assert run(*common, "copy") == 0
+        for _ in range(3):
+            assert run(*common, "verify") == 1  # rows exact; only sequences lag until cutover
+    finally:
+        w.stop.set()
+        w.join()
+    assert w.error is None, w.error
+    assert w.ops > 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("SET session_replication_role = replica")
+        d.execute("UPDATE orders SET qty = qty + 1 WHERE id = (SELECT min(id) FROM orders)")
+    assert run(*common, "verify") == 2
+    assert run(*common, "verify", "--static", "--checksum") == 2
+
+
+def _corrupt_pk(src):
+    """Reproduce a corrupt primary key: a second heap row with an existing key that the index never saw."""
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_t (id int PRIMARY KEY, v text)")
+        c.execute("INSERT INTO pk_t SELECT g, 'v' || g FROM generate_series(1, 100) g")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'pk_t_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO pk_t VALUES (5, 'duplicate')")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'pk_t_pkey'::regclass")
+    return admin
+
+
+def test_corrupt_primary_key_is_detected(dbs):
+    src, dst, _ = dbs
+    admin = _corrupt_pk(src)
+    common = ["--source", src, "--target", dst]
+    # The app role cannot create amcheck, so this is the heap duplicate scan.
+    assert run(*common, "check-keys") == 3
+    # As superuser amcheck runs too (and is dropped again afterwards).
+    from chmig.catalog import discover
+    from chmig.keycheck import check_keys
+    with psycopg.connect(admin, autocommit=True) as a:
+        tables = [t for t in discover(a) if t.name == "pk_t"]
+    problems = check_keys(admin, tables)
+    assert any("pk_t_pkey is corrupt" in p for p in problems), problems
+    with psycopg.connect(admin, autocommit=True) as a:
+        assert a.execute("SELECT count(*) FROM pg_extension WHERE extname = 'amcheck'").fetchone()[0] == 0
+    # setup refuses and installs nothing on the source.
+    assert run(*common, "setup") == 3
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'chmig%'").fetchone()[0] == 0
+    # Forced through, the copy keeps one of the two rows, and verify reports the table.
+    assert run(*common, "setup", "--skip-key-check") == 0
+    assert run(*common, "copy") == 0
+    assert run(*common, "verify") == 2
+    assert run(*common, "verify", "--static") == 2
+
+
+def test_consistent_snapshot_copy_fails_on_duplicate_key(dbs):
+    src, dst, _ = dbs
+    _corrupt_pk(src)
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup", "--skip-key-check") == 0
+    assert run(*common, "copy", "--consistent-snapshot") == 3
+
+
+def test_missing_index_entry_found_without_amcheck(dbs):
+    """A heap row the key index never saw, with no duplicate key: amcheck-free path must still catch it."""
+    src, dst, _ = dbs
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_m (id int PRIMARY KEY, v text)")
+        c.execute("INSERT INTO pk_m SELECT g, 'v' FROM generate_series(1, 100) g")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'pk_m_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO pk_m VALUES (1000, 'unindexed')")
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'pk_m_pkey'::regclass")
+    assert run("--source", src, "--target", dst, "check-keys", "--no-amcheck") == 3
+
+
+def test_duplicate_key_after_setup_is_caught_by_verify(dbs):
+    """Corruption that appears after setup: apply keeps one of the rows, and verify reports the table."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    from psycopg.conninfo import conninfo_to_dict
+    admin = _with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"])
+    with psycopg.connect(src, autocommit=True) as c:
+        k = c.execute("SELECT min(id) FROM customers").fetchone()[0]
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = false, indisvalid = false WHERE indexrelid = 'customers_pkey'::regclass")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO customers (id, email, name) VALUES (%s, 'dup@example.com', 'dup')", (k,))
+    with psycopg.connect(admin, autocommit=True) as a:
+        a.execute("UPDATE pg_index SET indisready = true, indisvalid = true WHERE indexrelid = 'customers_pkey'::regclass")
+    assert run(*common, "sync", "--once") == 0
+    assert run(*common, "verify") == 2
+    assert run(*common, "check-keys") == 3
+
+
+def test_exact_verify_timeout_keeps_other_results_and_fails(dbs, monkeypatch, caplog):
+    """A table that times out must not hide another table's mismatch, and is a failure, not a warning."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("SET session_replication_role = replica")
+        d.execute("UPDATE orders SET qty = qty + 1 WHERE id = (SELECT min(id) FROM orders)")
+    from chmig import verify as v
+    real = v._hash_sql
+
+    def slow(t):
+        q = real(t)
+        if t.name == "customers":  # hashed before orders? order does not matter: both must be reported
+            return psycopg.sql.SQL("SELECT * FROM ({}) x CROSS JOIN LATERAL (SELECT pg_sleep(3)) y").format(q)
+        return q
+    monkeypatch.setattr(v, "_hash_sql", slow)
+    assert run(*common, "verify", "--timeout", "1") == 2
+    text = caplog.text
+    assert "TIMEOUT  public.customers" in text
+    assert "MISMATCH public.orders" in text
+
+
+def test_index_vs_heap_uses_the_key_index(dbs):
+    """With a second btree on the same column, the count must still come through the primary key."""
+    src, dst, _ = dbs
+    from chmig.catalog import discover
+    from chmig.keycheck import index_vs_heap
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE pk_two (id int PRIMARY KEY, v text)")
+        c.execute("CREATE INDEX pk_two_id_v ON pk_two (id, v)")
+        c.execute("INSERT INTO pk_two SELECT g, 'v' FROM generate_series(1, 1000) g")
+        c.execute("ANALYZE pk_two")
+        t = [x for x in discover(c) if x.name == "pk_two"][0]
+        res = index_vs_heap(c, t)
+    assert len(res) == 1 and res[0][1] == 1000 and res[0][2] in (1000, None), res
+
+
+def test_exact_round_applies_backlog_larger_than_batch_in_slices(dbs):
+    """The verify round takes every queued key, in batch-sized slices within one snapshot."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE customers SET name = name || '!' WHERE id <= 500")
+    ap, by = _applier(src, dst)
+    ap.batch = 37  # many slices
+    seen = {}
+    try:
+        ap.round(check=lambda s, d: seen.update(
+            q=s.execute(f"SELECT count(*) FROM {by['public.customers'].delta_ident.as_string(s)}").fetchone()[0]))
+    finally:
+        ap.close()
+    assert seen["q"] == 0  # the whole backlog was taken inside the round
+    assert run(*common, "verify", "--static", "--checksum") in (0, 1)
+
+
+def test_exact_round_slices_handle_a_unique_value_moving_between_rows(dbs):
+    """Two customers swap emails; in 1-key slices the round must still apply both together."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src) as c:
+        a, b = [r[0] for r in c.execute("SELECT id FROM customers ORDER BY id LIMIT 2")]
+        ea, eb = [c.execute("SELECT email FROM customers WHERE id = %s", (i,)).fetchone()[0] for i in (a, b)]
+        c.execute("UPDATE customers SET email = 'tmp-swap' WHERE id = %s", (a,))
+        c.execute("UPDATE customers SET email = %s WHERE id = %s", (ea, b))
+        c.execute("UPDATE customers SET email = %s WHERE id = %s", (eb, a))
+    ap, _ = _applier(src, dst)
+    ap.batch = 1
+    try:
+        assert ap.round(check=lambda s, d: None) >= 2
+    finally:
+        ap.close()
+    assert run(*common, "verify", "--static", "--checksum") in (0, 1)
+
+
+def test_partitioned_insert_queues_no_null_key(dbs):
+    src, dst, _ = dbs
+    assert run("--source", src, "--target", dst, "setup") == 0
+    from chmig.catalog import discover
+    with psycopg.connect(src, autocommit=True) as c:
+        t = [x for x in discover(c) if x.name == "events"][0]
+        c.execute("INSERT INTO events VALUES (999001, DATE '2026-03-01', 'x')")
+        assert c.execute(f"SELECT count(*) FROM {t.delta_ident.as_string(c)} WHERE id IS NULL").fetchone()[0] == 0
