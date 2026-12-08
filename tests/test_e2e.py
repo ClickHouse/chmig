@@ -761,3 +761,19 @@ def test_drain_once_empties_a_queue_of_hot_keys(dbs):
     finally:
         ap.close()
     assert left == 0
+
+
+def test_pending_marks_capped_counts_as_lower_bounds(dbs):
+    """A hot key can fill the capped sample, so a capped count must say it is a lower bound."""
+    src, dst, _ = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    from chmig import capture
+    ap, by = _applier(src, dst)
+    ap.close()
+    t = by["public.customers"]
+    with psycopg.connect(src, autocommit=True) as c:
+        for _ in range(10):
+            c.execute("UPDATE customers SET name = name WHERE id = 1")
+        assert capture.pending(c, [t], cap=1000)[t.fqn] == (10, 1, False)
+        assert capture.pending(c, [t], cap=5)[t.fqn][2] is True

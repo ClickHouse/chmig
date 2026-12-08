@@ -208,9 +208,11 @@ def cutover(src_url: str, dst_url: str, tables: list[Table], roles: list[str] | 
             n_pre = ap.drain()
         finally:
             ap.close()
-        backlog = sum(k for _, k in pending(src, tables).values())
-        log.info("pre-freeze drain applied %s keys in %.1fs; %s keys queued at the freeze",
-                 f"{n_pre:,}", time.time() - t_pre, f"{backlog:,}")
+        q = pending(src, tables)
+        backlog = sum(k for _, k, _ in q.values())
+        log.info("pre-freeze drain applied %s keys in %.1fs; %s%s keys queued at the freeze",
+                 f"{n_pre:,}", time.time() - t_pre, "at least " if any(c for *_, c in q.values()) else "",
+                 f"{backlog:,}")
         t0 = time.time()
         # The server's clock, not ours: a migrator clock behind the server's
         # would skip transactions that started just before the freeze.

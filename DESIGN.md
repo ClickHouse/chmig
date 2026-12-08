@@ -182,7 +182,7 @@ The FDE is right that triggers don't scale without limit. Specifically:
 2. **The queue tables bloat.** They're insert-then-delete. We set aggressive
    per-table autovacuum thresholds, but a sustained backlog still costs disk
    and I/O on Heroku. *Mitigate:* run `chmig sync` continuously once the copy
-   is done, and watch `chmig status` (`queued_keys_total`, `queue_size_mb`).
+   is done, and watch `chmig status` (`queued_keys_total`, `queue_size_mb`). Status reads at most 1M queued rows per table; past that, `queued_counts_are_lower_bounds` is true and the real key count may be much larger.
 3. **Applier throughput is the ceiling.** If the source's sustained change rate
    is higher than what one applier can push across the network, lag grows
    without bound. *Next steps if needed:* parallel per-table appliers, and

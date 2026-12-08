@@ -218,11 +218,12 @@ def cmd_status(args):
         try:
             q = capture.pending(src, tables)
             # Rows = changes queued; keys = distinct rows to apply (the real work). Each
-            # table counts at most 1M queued rows.
-            out["queued_rows_total"] = sum(n for n, _ in q.values())
-            out["queued_keys_total"] = sum(k for _, k in q.values())
-            out["queued_top"] = {t: {"rows": n, "keys": k}
-                                 for t, (n, k) in sorted(q.items(), key=lambda kv: -kv[1][1])[:10]}
+            # table reads at most 1M queued rows; past that both counts are lower bounds.
+            out["queued_rows_total"] = sum(n for n, _, _ in q.values())
+            out["queued_keys_total"] = sum(k for _, k, _ in q.values())
+            out["queued_counts_are_lower_bounds"] = any(c for _, _, c in q.values())
+            out["queued_top"] = {t: {"rows": n, "keys": k, **({"at_least": True} if c else {})}
+                                 for t, (n, k, c) in sorted(q.items(), key=lambda kv: -kv[1][0])[:10]}
             out["queue_size_mb"] = round(src.execute(
                 "SELECT coalesce(sum(pg_total_relation_size(c.oid)),0)::bigint FROM pg_class c "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s", (SCHEMA,)).fetchone()[0] / 1e6, 1)
