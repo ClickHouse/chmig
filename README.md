@@ -87,7 +87,11 @@ export SOURCE_URL="postgresql://owner:...@<source-host>:5432/db"     # the prima
 export TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=require"  # direct port, not PgBouncer
 ```
 
-## Runbook
+## Commands
+
+For a real migration, follow [RUNBOOK.md](RUNBOOK.md): the checks to run before
+setup, the ground rules while sync runs, the cutover checklist and the recovery
+steps. The commands in order:
 
 ```bash
 chmig preflight             # read-only; FAIL items must be fixed first, CONFIRM items need --accept <code>
