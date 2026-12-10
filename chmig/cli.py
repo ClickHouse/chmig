@@ -266,10 +266,10 @@ def cmd_cutover(args):
         # lifted and the ones already enabled are turned off again (sync resumes).
         try:
             target.enable_triggers(dst)
+            target.set_state(dst, "phase", "switched")
         except BaseException:
             target.disable_triggers(dst, tables)
             raise
-        target.set_state(dst, "phase", "switched")
 
     cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
                 schemas=args.schema, finish=finish)
@@ -277,7 +277,8 @@ def cmd_cutover(args):
         # Static: the queue is empty and the source frozen, so comparing the tables
         # as they are is exact. A live verify would run an apply round, and with the
         # app's triggers back on, ALWAYS/REPLICA ones (statement triggers too) would fire.
-        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role,
+        # Always hash content (as the exact live verify did): a doubled value keeps the row count.
+        return verify(args.source, args.target, tables, checksum=True, replica_role=replica_role,
                       schemas=args.schema, live=False)
     return 0
 
@@ -415,7 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--wait-timeout", type=float, default=120)
     c.add_argument("--allow-missing-indexes", action="store_true",
                    help="cut over although some deferred indexes failed to build")
-    c.add_argument("--checksum", action="store_true")
+    c.add_argument("--checksum", action="store_true", help=argparse.SUPPRESS)  # always on now
     c.add_argument("--no-verify", action="store_true")
     c.add_argument("--fence", choices=["revoke", "read-only"], default="revoke",
                    help="revoke: per-table REVOKE from the app roles, restored exactly by revert (default). "
