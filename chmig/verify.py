@@ -181,12 +181,12 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
         for nsp, name in sequences(src, schemas):  # every sequence, as cutover syncs them all
             ident = sql.Identifier(nsp, name)
             sv = src.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
-            try:
-                tv = dst.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
-            except psycopg.errors.UndefinedTable:
-                log.error("MISSING  sequence %s.%s on target", nsp, name)
-                worst = 2
+            # Missing on the target (left out of the schema copy) is what cutover warns about too.
+            if dst.execute("SELECT to_regclass(%s)", (ident.as_string(dst),)).fetchone()[0] is None:
+                log.warning("MISSING  sequence %s.%s on target (not synced)", nsp, name)
+                worst = max(worst, 1)
                 continue
+            tv = dst.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
             if tv < sv:
                 log.warning("SEQUENCE %s.%s target=%s behind source=%s (run cutover to sync)", nsp, name, tv, sv)
                 worst = max(worst, 1)

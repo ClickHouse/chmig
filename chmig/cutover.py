@@ -27,12 +27,22 @@ WHERE c.oid = %s AND a.privilege_type = ANY(%s)
 GROUP BY 1
 """
 
+# Column-level INSERT/UPDATE grants live in pg_attribute.attacl, not relacl.
+COLUMN_GRANTS = """
+SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END, a.privilege_type, att.attname
+FROM pg_attribute att, aclexplode(att.attacl) a
+WHERE att.attrelid = %s AND att.attnum > 0 AND NOT att.attisdropped AND att.attacl IS NOT NULL
+  AND a.privilege_type IN ('INSERT', 'UPDATE')
+ORDER BY 1, 2, 3
+"""
+
 # Roles that could write to any of these tables, however they got the privilege.
 WRITERS = """
 SELECT r.rolname, r.rolsuper, r.rolcanlogin FROM pg_roles r
 WHERE r.rolname NOT LIKE 'pg\\_%%'
   AND EXISTS (SELECT 1 FROM unnest(%s::oid[]) t(oid), unnest(%s::text[]) p(priv)
-              WHERE has_table_privilege(r.oid, t.oid, p.priv))
+              WHERE has_table_privilege(r.oid, t.oid, p.priv)
+                 OR (p.priv IN ('INSERT', 'UPDATE') AND has_any_column_privilege(r.oid, t.oid, p.priv)))
 ORDER BY 1
 """
 
@@ -44,6 +54,17 @@ def writer_roles(src, tables: list[Table]) -> list[tuple[str, bool, bool]]:
 
 def _grantee(role: str) -> sql.Composable:
     return sql.SQL("PUBLIC") if role == "PUBLIC" else sql.Identifier(role)
+
+
+def _priv_list(privs: list[str]) -> sql.Composable:
+    """A recorded privilege list as GRANT/REVOKE syntax. "UPDATE:col" is a column grant."""
+    out = []
+    for p in privs:
+        priv, _, col = p.partition(":")
+        if priv not in PRIVS:
+            continue
+        out.append(sql.SQL("{} ({})").format(sql.SQL(priv), sql.Identifier(col)) if col else sql.SQL(priv))
+    return sql.SQL(", ").join(out)
 
 
 def freeze_writes(src, tables: list[Table], timeout: float = 120) -> None:
@@ -73,11 +94,16 @@ def freeze_writes(src, tables: list[Table], timeout: float = 120) -> None:
                     log.info("waited %.1fs for transactions that wrote before the freeze", time.time() - t0)
                 by_role: dict[str, int] = {}
                 for t in tables:
+                    grants: dict[str, list[str]] = {}
                     for role, held in src.execute(DIRECT_GRANTS, (t.oid, list(PRIVS))).fetchall():
+                        grants.setdefault(role, []).extend(held)
+                    for role, priv, col in src.execute(COLUMN_GRANTS, (t.oid,)).fetchall():
+                        grants.setdefault(role, []).append(f"{priv}:{col}")
+                    for role, held in grants.items():
                         src.execute(f"INSERT INTO {SCHEMA}.revoked(nsp, rel, role, privs) VALUES (%s,%s,%s,%s) "
                                     "ON CONFLICT DO NOTHING", (t.schema, t.name, role, held))
                         src.execute(sql.SQL("REVOKE {} ON {} FROM {}").format(
-                            sql.SQL(", ").join(sql.SQL(p) for p in held), t.ident, _grantee(role)))
+                            _priv_list(held), t.ident, _grantee(role)))
                         by_role[role] = by_role.get(role, 0) + 1
                 for role, n in sorted(by_role.items()):
                     log.info("revoked %s on %d tables from role %s", "/".join(PRIVS), n, role)
@@ -172,8 +198,7 @@ def unfreeze_writes(src) -> int:
     for nsp, rel, role, privs in rows:
         with src.transaction():
             src.execute(sql.SQL("GRANT {} ON {} TO {}").format(
-                sql.SQL(", ").join(sql.SQL(p) for p in privs if p in PRIVS),
-                sql.Identifier(nsp, rel), _grantee(role)))
+                _priv_list(privs), sql.Identifier(nsp, rel), _grantee(role)))
             src.execute(f"DELETE FROM {SCHEMA}.revoked WHERE nsp=%s AND rel=%s AND role=%s", (nsp, rel, role))
     log.info("restored write privileges on %d (table, role) pairs", len(rows))
     return len(rows)
@@ -225,6 +250,10 @@ def sync_sequences(src, dst, schemas: list[str] | None = None) -> int:
     only those the migrated tables use). A sequence missing on the target is
     reported, not fatal: it was left out of the schema copy on purpose."""
     seqs, missing = sequences(src, schemas), []
+    hidden = sequences(src, schemas, readable=False)
+    if hidden:
+        log.warning("%d sequence(s) can't be read by this role and were not synced: %s", len(hidden),
+                    ", ".join(f"{a}.{b}" for a, b in hidden[:20]))
     for nsp, name in seqs:
         last, called = src.execute(sql.SQL("SELECT last_value, is_called FROM {}").format(
             sql.Identifier(nsp, name))).fetchone()
