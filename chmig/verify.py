@@ -15,7 +15,7 @@ import psycopg
 from psycopg import sql
 
 from .apply import Applier
-from .catalog import Table, sequences
+from .catalog import Table, sequences, table_sequences
 from .db import SCHEMA, SESSION, qcols
 from .keycheck import NO_INDEX_SCANS
 
@@ -178,17 +178,31 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
                     worst = 2
                     continue
             log.info("OK       %s (%s rows%s)", t.fqn, f"{a:,}", ", checksum ok" if checksum else "")
-        for nsp, name in sequences(src, schemas):  # every sequence, as cutover syncs them all
+        used = set(map(tuple, src.execute(
+            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = ANY(%s::oid[])", (table_sequences(src, tables),)).fetchall()))
+        for nsp, name in sequences(src, schemas, tables=tables):  # what cutover syncs
             ident = sql.Identifier(nsp, name)
-            sv = src.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
-            # Missing on the target (left out of the schema copy) is what cutover warns about too.
+            sv, sc, inc = src.execute(sql.SQL("SELECT s.last_value, s.is_called, p.seqincrement FROM {} s, "
+                                              "pg_sequence p WHERE p.seqrelid = %s::regclass").format(ident),
+                                      (ident.as_string(src),)).fetchone()
+            # Missing on the target (left out of the schema copy) is what cutover warns about too;
+            # but a sequence a migrated table's default draws from is needed there.
             if dst.execute("SELECT to_regclass(%s)", (ident.as_string(dst),)).fetchone()[0] is None:
-                log.warning("MISSING  sequence %s.%s on target (not synced)", nsp, name)
-                worst = max(worst, 1)
+                if (nsp, name) in used:
+                    log.error("MISSING  sequence %s.%s on target, used by a migrated table's default", nsp, name)
+                    worst = 2
+                else:
+                    log.warning("MISSING  sequence %s.%s on target (not synced)", nsp, name)
+                    worst = max(worst, 1)
                 continue
-            tv = dst.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
-            if tv < sv:
-                log.warning("SEQUENCE %s.%s target=%s behind source=%s (run cutover to sync)", nsp, name, tv, sv)
+            tv, tc = dst.execute(sql.SQL("SELECT last_value, is_called FROM {}").format(ident)).fetchone()
+            # Position as (last_value, is_called): nextval() returns last_value
+            # itself while is_called is false, so 5000|f is behind 5000|t.
+            behind = (tv, tc) < (sv, sc) if inc > 0 else (tv, not tc) > (sv, not sc)
+            if behind:
+                log.warning("SEQUENCE %s.%s target=%s%s behind source=%s%s (run cutover to sync)", nsp, name,
+                            tv, "" if tc else " (not called)", sv, "" if sc else " (not called)")
                 worst = max(worst, 1)
     log.info({0: "ALL CHECKS PASSED", 1: "VERIFIED WITH WARNINGS", 2: "FAILED"}[worst])
     return worst

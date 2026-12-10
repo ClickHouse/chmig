@@ -346,7 +346,7 @@ def cmd_logical(args):
                 cut.freeze_writes(app_src, tables)
                 with psycopg.connect(args.source, autocommit=True) as pub:
                     logical.wait_caught_up(pub, dst)
-                cut.sync_sequences(app_src, dst, args.schema)
+                cut.sync_sequences(app_src, dst, args.schema, tables)
         elif args.action == "drop":
             logical.drop(dst)
     return 0
