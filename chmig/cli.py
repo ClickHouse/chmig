@@ -13,7 +13,7 @@ import psycopg
 
 from . import capture, cutover as cut, logical, schema, target
 from .apply import Applier
-from .catalog import discover, schemas_of
+from .catalog import discover
 from .copy import initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
@@ -237,11 +237,15 @@ def cmd_cutover(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
         replica_role = bool(target.get_state(dst, "replica_role", True))
-    cut.cutover(args.source, args.target, tables, args.role, replica_role, args.wait_timeout, fence=args.fence)
+    if args.role:
+        log.warning("--role is no longer needed and is ignored: cutover freezes every role that can write")
+    cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
+                schemas=args.schema)
     with psycopg.connect(args.target, autocommit=True) as dst:
         target.set_state(dst, "phase", "switched")
     if not args.no_verify:
-        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role)
+        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role,
+                      schemas=args.schema)
     return 0
 
 
@@ -265,7 +269,7 @@ def cmd_verify(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
         replica_role = bool(target.get_state(dst, "replica_role", True))
-    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout,
+    return verify(args.source, args.target, tables, checksum=args.checksum, timeout_s=args.timeout, schemas=args.schema,
                   live=False if args.static else None, replica_role=replica_role)
 
 
@@ -293,10 +297,10 @@ def cmd_logical(args):
         elif args.action == "cutover":
             with psycopg.connect(args.app_source or args.source, autocommit=True) as app_src:
                 tables = discover(app_src, args.schema, args.exclude_table)
-                cut.freeze_writes(app_src, tables, args.role)
+                cut.freeze_writes(app_src, tables)
                 with psycopg.connect(args.source, autocommit=True) as pub:
                     logical.wait_caught_up(pub, dst)
-                cut.sync_sequences(app_src, dst, schemas_of(tables))
+                cut.sync_sequences(app_src, dst, args.schema)
         elif args.action == "drop":
             logical.drop(dst)
     return 0
@@ -362,7 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="phase, copy progress, queue depth").set_defaults(fn=cmd_status)
 
     c = sub.add_parser("cutover", help="freeze source writes, final drain, sync sequences, verify")
-    c.add_argument("--role", action="append", help="app role(s) to freeze (default: the source URL's user)")
+    c.add_argument("--role", action="append", help=argparse.SUPPRESS)  # ignored: every writer role is frozen
     c.add_argument("--wait-timeout", type=float, default=120)
     c.add_argument("--checksum", action="store_true")
     c.add_argument("--no-verify", action="store_true")
@@ -398,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("action", choices=["setup", "status", "cutover", "drop"])
     lg.add_argument("--publication", default="chmig")
     lg.add_argument("--app-source", help="non-publisher URL for freezing writes at cutover")
-    lg.add_argument("--role", action="append")
+    lg.add_argument("--role", action="append", help=argparse.SUPPRESS)  # ignored
     lg.set_defaults(fn=cmd_logical)
     return p
 

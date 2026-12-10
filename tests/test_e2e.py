@@ -195,7 +195,7 @@ def test_full_migration(dbs, copy_mode):
             "WHERE c.relname IN ('orders_customer_idx','orders_meta_idx','events_payload_idx')")}
         assert idx == {"orders_customer_idx": True, "orders_meta_idx": True, "events_payload_idx": True}
 
-    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other", "--checksum") == 0
+    assert run(*common, "cutover", "--checksum") == 0  # finds both app credentials by itself
 
     # Heroku is frozen for both app credentials; target sequence moved.
     for url in (src, other):
@@ -335,21 +335,42 @@ def test_preflight_blocks_legacy_inheritance(dbs):
                "preflight") == 0
 
 
-def test_freeze_refuses_when_a_group_role_still_grants_writes(dbs):
+def test_freeze_covers_group_roles_and_public_and_revert_restores_them(dbs):
+    """No role list: grants to a group role and to PUBLIC are frozen too, and revert restores them exactly."""
     src, dst, other = dbs
     common = ["--source", src, "--target", dst]
     with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
         a.execute("DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='app_writers') THEN "
                   "CREATE ROLE app_writers NOLOGIN; END IF; END$$")
-        a.execute("GRANT app_writers TO heroku_other")
+        a.execute("DO $$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='heroku_third') THEN "
+                  "CREATE ROLE heroku_third LOGIN PASSWORD 'third'; END IF; END$$")
+        a.execute("GRANT app_writers TO heroku_third")
+    from psycopg.conninfo import conninfo_to_dict
+    third = _with_db(src, conninfo_to_dict(src)["dbname"], "heroku_third", "third")
     assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    # Same entries in any order (a re-GRANT appends at the end of the ACL).
+    acl = ("SELECT relname, (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(relacl) a), "
+           "(SELECT attacl::text FROM pg_attribute WHERE attrelid = c.oid AND attname = 'x') "
+           "FROM pg_class c WHERE relname IN ('kv', 'scratch') ORDER BY 1")
     with psycopg.connect(src, autocommit=True) as c:
+        c.execute("GRANT USAGE ON SCHEMA public TO app_writers")
         c.execute("GRANT INSERT ON kv TO app_writers")
-    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 2
+        c.execute("GRANT UPDATE ON scratch TO PUBLIC")
+        c.execute("GRANT SELECT, UPDATE (x) ON scratch TO heroku_third")  # a column-level grant only
+        before = c.execute(acl).fetchall()
+    assert run(*common, "cutover") in (0, 1)
+    with psycopg.connect(third, autocommit=True) as c:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("INSERT INTO kv VALUES ('third', NULL)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("UPDATE scratch SET x = 0 WHERE id = 1")
+    with psycopg.connect(other, autocommit=True) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute("UPDATE scratch SET x = x WHERE id = 1")
+    assert run(*common, "revert") == 0
     with psycopg.connect(src, autocommit=True) as c:
-        assert c.execute("SELECT count(*) FROM _chmig.revoked").fetchone()[0] == 0  # writes restored
-        c.execute("REVOKE INSERT ON kv FROM app_writers")
-    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") == 0
+        assert c.execute(acl).fetchall() == before
+    with psycopg.connect(third, autocommit=True) as c:
+        c.execute("INSERT INTO kv VALUES ('third', NULL)")
 
 
 def test_read_only_fence_cutover_and_revert(dbs):
@@ -359,7 +380,7 @@ def test_read_only_fence_cutover_and_revert(dbs):
     assert run(*common, "setup") == 0 and run(*common, "copy") == 0
     # A session of another role can't be ended without superuser: refuse, and lift the fence.
     other_app = psycopg.connect(other, autocommit=True)
-    assert run(*common, "cutover", "--fence", "read-only", "--role", "heroku_other") == 2
+    assert run(*common, "cutover", "--fence", "read-only") == 2
     other_app.execute("INSERT INTO scratch VALUES (3999, 4)")  # still writable
     other_app.close()
 
@@ -388,7 +409,7 @@ def test_cutover_waits_for_other_roles_writers(dbs):
     w = psycopg.connect(other)
     w.execute("UPDATE kv SET v = '\\xbb' WHERE k = 'k1'")  # wrote, not committed
     threading.Timer(2.0, w.commit).start()
-    assert run(*common, "cutover", "--role", "heroku_app", "--role", "heroku_other") in (0, 1)
+    assert run(*common, "cutover") in (0, 1)
     with psycopg.connect(dst, autocommit=True) as d:
         assert d.execute("SELECT v FROM kv WHERE k = 'k1'").fetchone()[0] == b"\xbb"
     w.close()
@@ -454,7 +475,7 @@ def test_blocked_round_resets_empty_streak(dbs):
     real = ap._round
     script = iter(["empty", "blocked", "empty_then_write"])
 
-    def fake(check=None):
+    def fake(check=None, all_keys=False):
         step = next(script, "empty")
         if step == "blocked":
             ap.blocked = True
@@ -777,3 +798,60 @@ def test_pending_marks_capped_counts_as_lower_bounds(dbs):
             c.execute("UPDATE customers SET name = name WHERE id = 1")
         assert capture.pending(c, [t], cap=1000)[t.fqn] == (10, 1, False)
         assert capture.pending(c, [t], cap=5)[t.fqn][2] is True
+
+
+def test_failed_cutover_after_the_freeze_restores_writes(dbs):
+    """A transaction left open across the freeze times the cutover out: the source must not stay frozen."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    hung = psycopg.connect(src)  # same role, so its xact_start is visible
+    hung.execute("SELECT 1")  # open transaction, idle
+    try:
+        assert run(*common, "cutover", "--wait-timeout", "2") == 2
+    finally:
+        hung.close()
+    with psycopg.connect(other, autocommit=True) as c:
+        c.execute("UPDATE kv SET v = NULL WHERE k = 'k1'")  # writable again
+    with psycopg.connect(src, autocommit=True) as c:
+        assert c.execute("SELECT count(*) FROM _chmig.revoked").fetchone()[0] == 0
+    assert run(*common, "cutover") in (0, 1)
+
+
+def test_drain_resolves_a_unique_value_moved_across_batches(dbs):
+    """Row A gives up a unique value and row B takes it, with B's key queued before A's
+    and a batch of 1: B's batch alone collides on the target. Cutover's drain must land it."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE customers SET name = name WHERE id = 2")  # queue B first
+        with c.transaction():
+            c.execute("UPDATE customers SET email = 'moved@x.io' WHERE id = 1")
+            c.execute("UPDATE customers SET email = 'c1@x.io' WHERE id = 2")
+    ap, _ = _applier(src, dst)
+    ap.batch = 1
+    try:
+        ap.drain(until_empty=True)
+    finally:
+        ap.close()
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT id, email FROM customers WHERE id IN (1, 2) ORDER BY 1").fetchall() == \
+            [(1, "moved@x.io"), (2, "c1@x.io")]
+
+
+def test_cutover_syncs_sequences_no_table_uses(dbs):
+    """A sequence in a schema with no migrated table, used only by app code, is synced too."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE SCHEMA counters; CREATE SEQUENCE counters.ticket_no")
+    from psycopg.conninfo import conninfo_to_dict
+    with psycopg.connect(_with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"]), autocommit=True) as a:
+        a.execute("CREATE SCHEMA ops; CREATE SEQUENCE ops.hidden_no")  # this role can't read it: skipped
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("SELECT nextval('counters.ticket_no') FROM generate_series(1, 42)")
+    assert run(*common, "cutover") in (0, 1)
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT last_value FROM counters.ticket_no").fetchone()[0] == 42
