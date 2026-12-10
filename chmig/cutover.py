@@ -270,7 +270,11 @@ def sync_sequences(src, dst, schemas: list[str] | None = None) -> int:
 
 
 def cutover(src_url: str, dst_url: str, tables: list[Table], replica_role: bool,
-            wait_timeout: float = 120, fence: str = "revoke", schemas: list[str] | None = None) -> None:
+            wait_timeout: float = 120, fence: str = "revoke", schemas: list[str] | None = None,
+            finish=None) -> None:
+    """finish: callable(dst) run last while the source is still frozen, so a
+    failure in it lifts the freeze like any other (cli uses it to switch the
+    target's app triggers back on)."""
     with psycopg.connect(src_url, autocommit=True) as src, psycopg.connect(dst_url, autocommit=True) as dst:
         # Drain while writes continue, so the frozen window only has to cover the
         # changes made since. (A backlog left by a long verify or a paused sync
@@ -312,6 +316,8 @@ def cutover(src_url: str, dst_url: str, tables: list[Table], replica_role: bool,
                 raise RuntimeError(f"queue not empty after final drain: {left}")
             log.info("final drain applied %s keys; queue empty", f"{n:,}")
             sync_sequences(src, dst, schemas)
+            if finish:
+                finish(dst)
         except BaseException as e:
             log.error("cutover failed while source writes were frozen (%s): %s", type(e).__name__,
                       str(e).splitlines()[0] if str(e) else "")
