@@ -90,7 +90,7 @@ export TARGET_URL="postgresql://postgres:...@<host>:5432/postgres?sslmode=requir
 ## Runbook
 
 ```bash
-chmig preflight             # read-only; FAIL items must be fixed first
+chmig preflight             # read-only; FAIL items must be fixed first, CONFIRM items need --accept <code>
 chmig check-keys            # optional: setup runs it too. amcheck + heap scan for corrupt primary keys
 chmig setup                 # check keys, schema copy, defer secondary indexes, install capture triggers
 chmig copy --workers 4      # chunked copy (parallel, resumable), then parallel index rebuild

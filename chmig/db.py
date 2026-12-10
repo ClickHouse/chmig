@@ -11,6 +11,20 @@ log = logging.getLogger("chmig")
 
 SCHEMA = "_chmig"  # migrator bookkeeping schema, created on both source and target
 
+# Fixed output/input settings for every session that moves rows as text (copy,
+# apply) or hashes them (verify), on both sides. A per-database or per-role
+# DateStyle, IntervalStyle, extra_float_digits, lc_monetary or lc_numeric on
+# either side would otherwise change values in transit (a DMY date read as MDY,
+# a float rounded, money in another locale) or make verify's text hash differ.
+SESSION = ("SET TimeZone = 'UTC'", "SET DateStyle = 'ISO, YMD'", "SET IntervalStyle = 'postgres'",
+           "SET extra_float_digits = 3", "SET bytea_output = 'hex'", "SET lc_monetary = 'C'",
+           "SET lc_numeric = 'C'")
+
+
+def set_session(conn) -> None:
+    for q in SESSION:
+        conn.execute(q)
+
 
 def connect(url: str, *, autocommit: bool = True, app: str = "chmig") -> psycopg.Connection:
     conn = psycopg.connect(url, autocommit=autocommit, application_name=app)

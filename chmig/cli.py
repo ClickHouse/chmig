@@ -14,7 +14,7 @@ import psycopg
 from . import capture, cutover as cut, logical, schema, target
 from .apply import Applier
 from .catalog import discover
-from .copy import initial_copy
+from .copy import ExclusionConflict, initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
 from .keycheck import EXIT_KEY_CORRUPTION, KeyCorruption, check_keys
@@ -40,13 +40,26 @@ def _tables(args, src):
 
 
 def cmd_preflight(args):
-    return 2 if preflight(args.source, args.target, args.schema, args.exclude_table).failed else 0
+    return 2 if preflight(args.source, args.target, args.schema, args.exclude_table, _accept(args)).failed else 0
+
+
+def _accept(args) -> set[str]:
+    return {c.strip() for v in (args.accept or []) for c in v.split(",") if c.strip()}
+
+
+def _unbuilt_indexes(dst) -> list[tuple[str, str, str | None]]:
+    try:
+        return dst.execute(f"SELECT nsp || '.' || name, status, error FROM {SCHEMA}.deferred_indexes "
+                           "WHERE status <> 'built' ORDER BY 1").fetchall()
+    except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
+        return []  # setup never ran here, or cleanup already dropped the schema
 
 
 def cmd_setup(args):
     """Idempotent: safe to re-run after an interruption (e.g. a dyno restart)."""
-    if not args.force and preflight(args.source, args.target, args.schema, args.exclude_table).failed:
-        log.error("preflight failed; fix the FAIL items or pass --force")
+    if not args.force and preflight(args.source, args.target, args.schema, args.exclude_table,
+                                    _accept(args)).failed:
+        log.error("preflight failed; fix the FAIL items (or --accept the ones it allows), or pass --force")
         return 2
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         phase = target.get_state(dst, "phase")
@@ -141,12 +154,11 @@ def _phase(args):
         return target.get_state(dst, "phase")
 
 
-def _park(why: str) -> int:
+def _park(why: str, fix: str = "fix the keys on the source (see above)", rc: int = EXIT_KEY_CORRUPTION) -> int:
     """Stop working but keep the process alive: a restart loop would rescan the source every minute."""
-    log.error("%s. The worker is parked and will not retry; fix the keys on the source (see above), "
-              "then restart it.", why)
+    log.error("%s. The worker is parked and will not retry; %s, then restart it.", why, fix)
     STOP.wait()
-    return EXIT_KEY_CORRUPTION
+    return rc
 
 
 def cmd_run(args):
@@ -180,6 +192,10 @@ def cmd_run(args):
             except KeyCorruption as e:
                 log.error("%s", e)
                 return _park("the copy found two source rows with one primary key")
+            except ExclusionConflict as e:
+                log.error("%s", e)
+                return _park("the copy found source rows that conflict under an exclusion constraint",
+                             "make the target's exclusion constraint match the source's (see above)", 1)
             if rc == 2:
                 log.error("copy incomplete; retrying failed tables in 60s")
                 STOP.wait(60)
@@ -239,6 +255,13 @@ def cmd_cutover(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
         tables = _tables(args, src)
         replica_role = bool(target.get_state(dst, "replica_role", True))
+        unbuilt = _unbuilt_indexes(dst)
+        if unbuilt and not args.allow_missing_indexes:
+            for name, status, err in unbuilt:
+                log.error("index %s is not built on the target (%s%s)", name, status, f": {err}" if err else "")
+            log.error("cutover refused: %d deferred index(es) are missing on the target, so the app would run "
+                      "without them. Run `chmig rebuild-indexes` (or pass --allow-missing-indexes)", len(unbuilt))
+            return 2
     if args.role:
         log.warning("--role is no longer needed and is ignored: cutover freezes every role that can write")
     def finish(dst):
@@ -299,6 +322,11 @@ def cmd_cleanup(args):
         capture.remove(src)
     if args.target_too:
         with psycopg.connect(args.target, autocommit=True) as dst:
+            for name, status, err in _unbuilt_indexes(dst):
+                log.warning("index %s was never built on the target (%s); its definition is lost with %s: "
+                            "%s", name, status, SCHEMA, dst.execute(
+                                f"SELECT def FROM {SCHEMA}.deferred_indexes WHERE nsp || '.' || name = %s",
+                                (name,)).fetchone()[0])
             target.enable_triggers(dst)  # a migration abandoned before cutover leaves them as they were
             dst.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
             log.info("dropped %s bookkeeping schema from target", SCHEMA)
@@ -332,6 +360,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="target Postgres URL, direct port not a pooler (env TARGET_URL)")
     p.add_argument("--schema", action="append", help="limit to this schema (repeatable; default: all app schemas)")
     p.add_argument("--exclude-table", action="append", help="schema.table to leave out (repeatable)")
+    p.add_argument("--accept", action="append", default=[x for x in [os.environ.get("CHMIG_ACCEPT")] if x],
+                   metavar="CODE", help="go ahead despite a preflight CONFIRM item (repeatable or comma-separated; "
+                                        "env CHMIG_ACCEPT): many-tables, deferrable-constraints, collation")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -386,6 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("cutover", help="freeze source writes, final drain, sync sequences, verify")
     c.add_argument("--role", action="append", help=argparse.SUPPRESS)  # ignored: every writer role is frozen
     c.add_argument("--wait-timeout", type=float, default=120)
+    c.add_argument("--allow-missing-indexes", action="store_true",
+                   help="cut over although some deferred indexes failed to build")
     c.add_argument("--checksum", action="store_true", help=argparse.SUPPRESS)  # always on now
     c.add_argument("--no-verify", action="store_true")
     c.add_argument("--fence", choices=["revoke", "read-only"], default="revoke",
