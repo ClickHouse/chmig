@@ -1,7 +1,7 @@
 {
   "name": "chmig: trigger-based Postgres migration",
   "description": "Minimal-downtime migration off Heroku Postgres (or any Postgres without WAL access) to ClickHouse managed Postgres or another Postgres, using trigger-based change capture. Runs as a temporary worker app; delete it after cutover.",
-  "repository": "https://github.com/ClickHouse/heroku-chpg-migrator",
+  "repository": "https://github.com/ClickHouse/chmig",
   "keywords": [
     "postgres",
     "migration",
