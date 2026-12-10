@@ -261,14 +261,24 @@ def cmd_cutover(args):
             return 2
     if args.role:
         log.warning("--role is no longer needed and is ignored: cutover freezes every role that can write")
-    cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
-                schemas=args.schema)
-    with psycopg.connect(args.target, autocommit=True) as dst:
-        target.enable_triggers(dst)
+    def finish(dst):
+        # Inside the frozen window: if a trigger won't come back, the freeze is
+        # lifted and the ones already enabled are turned off again (sync resumes).
+        try:
+            target.enable_triggers(dst)
+        except BaseException:
+            target.disable_triggers(dst, tables)
+            raise
         target.set_state(dst, "phase", "switched")
+
+    cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
+                schemas=args.schema, finish=finish)
     if not args.no_verify:
+        # Static: the queue is empty and the source frozen, so comparing the tables
+        # as they are is exact. A live verify would run an apply round, and with the
+        # app's triggers back on, ALWAYS/REPLICA ones (statement triggers too) would fire.
         return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role,
-                      schemas=args.schema)
+                      schemas=args.schema, live=False)
     return 0
 
 
