@@ -160,3 +160,7 @@ straight into a leaf partition, a unique-value swap, FK cascades and
 TRUNCATEs, and writes through a second app credential. It then cuts over,
 checksum-verifies every table, checks that both credentials are frozen,
 reverts and cleans up.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
