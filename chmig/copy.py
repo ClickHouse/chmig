@@ -172,7 +172,7 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
         attempt = 0
         while True:
             try:
-                return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup)
+                return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup, src_url)
             except (errors.UniqueViolation, errors.ExclusionViolation) as e:
                 # An exclusion constraint (a booking range, say) collides the
                 # same way when its value moves between rows mid-copy.
@@ -213,14 +213,16 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                         conn.execute("ROLLBACK")
 
 
-def _check_dedup(src, dst, c: Chunk, inserted: int) -> None:
+def _check_dedup(src_url: str, dst, c: Chunk, inserted: int) -> None:
     """The dedup insert skips every conflict, on any unique index or exclusion
     constraint. That is right for a row whose value moved while the copy ran:
     the move changed the source row, so its key is in the change queue and
     sync rewrites it. A skipped row whose key is neither on the target nor in
     the queue is lost (another collation on the target, a corrupt source
-    index): fail instead. src is still in the chunk's snapshot, which saw the
-    queue entry of any change it saw."""
+    index): fail instead. The queue is read as it is now, on a connection of
+    its own, not in the chunk's snapshot: the value may have moved after that
+    snapshot was taken (the old image then collides with the new one another
+    chunk copied), and that move's queue entry is only visible now."""
     t = c.table
     if not t.key_cols:
         return
@@ -237,16 +239,26 @@ def _check_dedup(src, dst, c: Chunk, inserted: int) -> None:
              eq=sql.SQL(" AND ").join(sql.SQL("d.{k} = s.{k}").format(k=sql.Identifier(k)) for k in t.key_cols)
              )).fetchall()
     lost: list[tuple] = []
-    for i in range(0, len(absent), QUEUE_BATCH):
-        batch = absent[i:i + QUEUE_BATCH]
-        vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row))
-                                  for row in batch)
-        lost += src.execute(sql.SQL(
-            "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
-        ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
-                 vnames=keys, delta=t.delta_ident,
-                 eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
-                                          for k, ty in t.key))).fetchall()
+    if not absent:
+        return
+    with psycopg.connect(src_url, autocommit=True, application_name="chmig-copy") as queue:
+        for i in range(0, len(absent), QUEUE_BATCH):
+            batch = absent[i:i + QUEUE_BATCH]
+            vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row))
+                                      for row in batch)
+            lost += queue.execute(sql.SQL(
+                "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
+            ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
+                     vnames=keys, delta=t.delta_ident,
+                     eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
+                                              for k, ty in t.key))).fetchall()
+    if lost:
+        # A sync running alongside may have applied (and dequeued) a key since the
+        # look at the target above; such a key is on the target now.
+        # Only the first few are re-checked when there are many: all of them failing is the usual case.
+        lost = [r for r in lost[:20] if not dst.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {} d WHERE {})").format(
+            t.ident, sql.SQL(" AND ").join(sql.SQL("d.{} = {}::{}").format(sql.Identifier(k), sql.Literal(v), sql.SQL(ty))
+                                           for (k, ty), v in zip(t.key, r)))).fetchone()[0]] + lost[20:]
     if lost:
         shown = ", ".join(str(r if len(r) > 1 else r[0]) for r in lost[:5])
         raise ConstraintConflict(
@@ -257,7 +269,8 @@ def _check_dedup(src, dst, c: Chunk, inserted: int) -> None:
             "`chmig check-keys`)")
 
 
-def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) -> tuple[int, int, bool]:
+def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup,
+               src_url: str) -> tuple[int, int, bool]:
     t = c.table
     src.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
     if snapshot:
@@ -284,7 +297,7 @@ def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) ->
         rows = dst.execute(sql.SQL(
             "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE SELECT {} FROM chmig_chunk ORDER BY {} ON CONFLICT DO NOTHING")
             .format(t.ident, cols, cols, order)).rowcount
-        _check_dedup(src, dst, c, rows)
+        _check_dedup(src_url, dst, c, rows)
     dst.execute(f"INSERT INTO {SCHEMA}.copy_chunks (unit, tbl, rows, bytes, dedup) VALUES (%s, %s, %s, %s, %s)",
                 (c.unit, t.fqn, rows, moved, dedup))
     dst.execute("COMMIT")
