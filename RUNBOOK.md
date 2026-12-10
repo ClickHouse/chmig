@@ -125,8 +125,9 @@ chmig status                 # queue depth, queue_size_mb, copy and index status
       ORDER BY xact_start;
       ```
 - [ ] Decide how long a verify you can afford while the app is down. On tables of tens of GB,
-      `cutover --checksum` can time out after the freeze. Run cutover without `--checksum`, then
-      `chmig verify --static --checksum --timeout 7200` while the source is still frozen. Budget
+      cutover's built-in checksum verify (300 s per table) can time out after the freeze. Run
+      `chmig cutover --no-verify`, then `chmig verify --static --checksum --timeout 7200` while
+      the source is still frozen. Budget
       about 15 to 25 minutes per 77 GB.
 
 ## 5. Cutover
@@ -139,7 +140,7 @@ chmig status                 # queue depth, queue_size_mb, copy and index status
    rely on that fence behind a pooler.
 3. Run the cutover:
    ```
-   chmig cutover --checksum        # or without --checksum on very large tables (§4)
+   chmig cutover                   # verifies with checksums; --no-verify on very large tables (§4)
    ```
    It revokes every write grant on the migrated tables from every role (all credentials, group
    roles and PUBLIC), waits for older transactions, drains the queue, syncs every sequence

@@ -55,7 +55,7 @@ heroku run --type worker -a my-chmig chmig status
 When `status` shows the queue near empty, put the app in maintenance mode, then:
 
 ```bash
-heroku run --type worker -a my-chmig chmig cutover --checksum       # safe to run while the worker is up
+heroku run --type worker -a my-chmig chmig cutover                  # safe to run while the worker is up
 # point the app's DATABASE_URL at the target, test, then:
 heroku ps:scale worker=0 -a my-chmig
 heroku run --type worker -a my-chmig chmig cleanup --target-too
@@ -104,7 +104,7 @@ chmig status                # phase, copy progress, queue depth / size
 chmig verify               # any time; exact even while the source takes writes (pauses sync while it hashes)
 
 # Cutover (put the app in maintenance mode first)
-chmig cutover --checksum
+chmig cutover
 #   REVOKE every write grant on the migrated tables, from every role, group
 #   role and PUBLIC (no role list needed) -> wait for older transactions ->
 #   final drain -> sync every sequence -> verify. Then repoint the app.
