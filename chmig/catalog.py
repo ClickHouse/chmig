@@ -126,11 +126,13 @@ def schemas_of(tables: list[Table]) -> list[str]:
     return sorted({t.schema for t in tables})
 
 
-def sequences(conn, schemas: list[str] | None = None) -> list[tuple[str, str]]:
+def sequences(conn, schemas: list[str] | None = None, readable: bool = True) -> list[tuple[str, str]]:
     """Every sequence in the database (or in `schemas`), except extension-owned
     ones and our own. Not only those owned by or used in the migrated tables:
     whether an app uses a sequence can't be read reliably from the catalog
-    (nextval() in app code, a default on another table), so sync them all."""
+    (nextval() in app code, a default on another table), so sync them all.
+    readable=False lists the ones this role can't read instead (no USAGE on
+    the schema or no SELECT on the sequence), which can't be synced."""
     rows = conn.execute(
         f"""
         SELECT n.nspname, c.relname FROM pg_class c
@@ -140,7 +142,10 @@ def sequences(conn, schemas: list[str] | None = None) -> list[tuple[str, str]]:
           AND n.nspname NOT LIKE 'pg\\_%%'
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
                           AND d.objid = c.oid AND d.deptype = 'e')
+          -- CASE: the planner may test this before relkind, and the function errors on non-sequences.
+          AND (CASE WHEN c.relkind = 'S' THEN has_schema_privilege(n.oid, 'USAGE')
+                    AND has_sequence_privilege(c.oid, 'SELECT') END) = %s
         ORDER BY 1, 2""",
-        (schemas, schemas),
+        (schemas, schemas, readable),
     ).fetchall()
     return [(a, b) for a, b in rows]
