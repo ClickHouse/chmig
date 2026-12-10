@@ -27,7 +27,7 @@ Agree on these with the app owner before you start. Each one comes from a failur
    and degenerate cases (huge multi-row updates) can cost more. Start in a quiet period and keep
    an eye on latency.
 5. **Don't trust primary keys on old Heroku databases.** Old Postgres releases and collation
-   changes have left corrupt key indexes there. `setup` runs `chmig check-keys` before installing
+   changes have left corrupt key and unique indexes there. `setup` runs `chmig check-keys` before installing
    anything, and verify reads the heap directly, so corruption is caught. Fix any it reports
    before you migrate.
 6. **Row-level security:** if any table uses RLS (especially `FORCE ROW LEVEL SECURITY`), talk to
@@ -169,6 +169,11 @@ FROZEN**, run `chmig revert` right away.
 - **Sync stops on a unique or exclusion conflict that a retry didn't resolve**: two source rows
   share a value the target's index forbids. Run `chmig check-keys` and look at the table the error
   names.
+- **Copy stops with "conflict ... on a unique index or exclusion constraint of the target that is
+  not the key"** (or `chmig run` parks with that message): a source row would have been dropped
+  because the target's index rejects it. Usually the databases collate differently (preflight's
+  `collation` item) or a unique index on the source is corrupt. `chmig check-keys` scans every
+  unique index, not only the key. Fix the cause, then re-run `chmig copy`.
 - **`cleanup` fails with "out of shared memory"** (thousands of tables): drop the `_chmig`
   functions and queue tables in batches of about 300 per transaction, then run
   `chmig cleanup --target-too`. Use psql in autocommit mode, not `-1`:

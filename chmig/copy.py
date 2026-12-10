@@ -44,9 +44,35 @@ from .db import SCHEMA, qcols, server_version_num, set_session, stream_copy
 from .keycheck import KeyCorruption
 
 
-class ExclusionConflict(RuntimeError):
-    """Rows of one snapshot conflict under the target's exclusion constraint.
-    Retrying the same snapshot cannot help, so the copy stops instead of looping."""
+class ConstraintConflict(RuntimeError):
+    """Source rows conflict under a target constraint other than the key (an
+    exclusion constraint, or a unique index that compares differently there,
+    say under another collation). Retrying cannot help, so the copy stops
+    instead of looping."""
+
+
+# The target's unique index on exactly the key columns (as the copy's key).
+KEY_INDEX_NAMES = """
+SELECT ic.relname FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+WHERE i.indisunique AND i.indpred IS NULL
+  AND (i.indrelid = %(t)s::regclass
+       OR i.indrelid IN (SELECT relid FROM pg_partition_tree(%(t)s::regclass)))
+  AND (SELECT array_agg(a.attname::text ORDER BY a.attname) FROM unnest(i.indkey) k
+       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k) = %(cols)s
+"""
+
+
+def _is_key_conflict(dst, t: Table, e: Exception) -> bool:
+    """True when a UniqueViolation is on the key's own index (dst must be idle)."""
+    name = getattr(e.diag, "constraint_name", None)
+    if not name or not t.key_cols:
+        return True  # can't tell: treat it as the key, the stricter reading
+    names = {r for (r,) in dst.execute(KEY_INDEX_NAMES, {"t": t.ident.as_string(dst),
+                                                        "cols": sorted(t.key_cols)}).fetchall()}
+    return name in names
+
+
+LOST_SAMPLE = 1000
 
 log = logging.getLogger("chmig")
 
@@ -152,17 +178,21 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 # same way when its value moves between rows mid-copy.
                 if dedup:
                     raise
-                if snapshot and isinstance(e, errors.ExclusionViolation):
-                    # Not a key problem, so check-keys would not find it: the
-                    # source's rows conflict under the target's exclusion constraint.
-                    raise ExclusionConflict(f"{c.part}: source rows conflict under an exclusion constraint on "
-                                          f"the target ({str(e).splitlines()[0]}); compare the constraint "
-                                          "on both sides") from e
                 if snapshot:
-                    # One snapshot for the whole copy: a row cannot have moved, so
-                    # two source rows really share a key. Fail rather than drop one.
+                    # One snapshot for the whole copy: a row cannot have moved.
+                    if dst.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                        dst.execute("ROLLBACK")
+                    first = str(e).splitlines()[0]
+                    if isinstance(e, errors.ExclusionViolation) or not _is_key_conflict(dst, c.table, e):
+                        # Not a key problem, so check-keys would not find it.
+                        raise ConstraintConflict(
+                            f"{c.part}: source rows conflict under {getattr(e.diag, 'constraint_name', None) or 'a constraint'} "
+                            f"on the target, which is not the key ({first}). Usual causes: the databases use "
+                            "different collations (see preflight 'collation'), the constraint differs between "
+                            "the two sides, or a unique index on the source is corrupt (run `chmig check-keys`)") from e
+                    # Two source rows really share a key. Fail rather than drop one.
                     raise KeyCorruption(f"{c.part}: two source rows share a primary key "
-                                        f"({str(e).splitlines()[0]}); run `chmig check-keys`") from e
+                                        f"({first}); run `chmig check-keys`") from e
                 # A row moved between chunks while the copy ran; redo this chunk
                 # with dedup. Rows of a table that is being updated keep moving,
                 # so its remaining chunks go straight to dedup too.
@@ -181,6 +211,46 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 for conn in (src, dst):
                     if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                         conn.execute("ROLLBACK")
+
+
+def _check_dedup(src, dst, c: Chunk, inserted: int) -> None:
+    """The dedup insert skips every conflict, on any unique index or exclusion
+    constraint. That is right for a row whose value moved while the copy ran:
+    the move changed the source row, so its key is in the change queue and
+    sync rewrites it. A skipped row whose key is neither on the target nor in
+    the queue is lost (another collation on the target, a corrupt source
+    index): fail instead. src is still in the chunk's snapshot, which saw the
+    queue entry of any change it saw."""
+    t = c.table
+    if not t.key_cols:
+        return
+    staged = dst.execute("SELECT count(*) FROM chmig_chunk").fetchone()[0]
+    if inserted >= staged:
+        return
+    keys = qcols(t.key_cols)
+    absent = dst.execute(sql.SQL(
+        "SELECT DISTINCT {ktext} FROM chmig_chunk s WHERE NOT EXISTS (SELECT 1 FROM {tbl} d WHERE {eq}) LIMIT {n}"
+    ).format(ktext=sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier("s", k)) for k in t.key_cols),
+             tbl=t.ident, n=sql.Literal(LOST_SAMPLE),
+             eq=sql.SQL(" AND ").join(sql.SQL("d.{k} = s.{k}").format(k=sql.Identifier(k)) for k in t.key_cols)
+             )).fetchall()
+    if not absent:
+        return  # every skipped row's key is on the target: rows already copied by an earlier chunk
+    vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row)) for row in absent)
+    lost = src.execute(sql.SQL(
+        "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
+    ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
+             vnames=keys, delta=t.delta_ident,
+             eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
+                                      for k, ty in t.key))).fetchall()
+    if lost:
+        shown = ", ".join(str(r if len(r) > 1 else r[0]) for r in lost[:5])
+        raise ConstraintConflict(
+            f"{c.part} chunk {c.index + 1}/{c.count}: {len(lost)}{'+' if len(absent) == LOST_SAMPLE else ''} source "
+            f"row(s) conflict with other rows on a unique index or exclusion constraint of the target that is not "
+            f"the key, and no change of theirs is queued, so they would be lost (key {shown}). Usual causes: the "
+            "databases use different collations (see preflight 'collation') or a unique index on the source is "
+            "corrupt (run `chmig check-keys`)")
 
 
 def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) -> tuple[int, int, bool]:
@@ -210,6 +280,7 @@ def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) ->
         rows = dst.execute(sql.SQL(
             "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE SELECT {} FROM chmig_chunk ORDER BY {} ON CONFLICT DO NOTHING")
             .format(t.ident, cols, cols, order)).rowcount
+        _check_dedup(src, dst, c, rows)
     dst.execute(f"INSERT INTO {SCHEMA}.copy_chunks (unit, tbl, rows, bytes, dedup) VALUES (%s, %s, %s, %s, %s)",
                 (c.unit, t.fqn, rows, moved, dedup))
     dst.execute("COMMIT")
@@ -298,7 +369,7 @@ def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapsh
                              c.index + 1, c.count, f"{rows:,}", moved / 1e6)
                 except Rewritten:
                     rewritten[c.part] = c.table.fqn
-                except (KeyCorruption, ExclusionConflict) as e:
+                except (KeyCorruption, ConstraintConflict) as e:
                     corrupt = corrupt or e
                     failures.add(c.table.fqn)
                     log.error("copy of %s chunk %d: %s", c.part, c.index, e)

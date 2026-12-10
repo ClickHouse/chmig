@@ -14,7 +14,7 @@ import psycopg
 from . import capture, cutover as cut, logical, schema, target
 from .apply import Applier
 from .catalog import discover
-from .copy import ExclusionConflict, initial_copy
+from .copy import ConstraintConflict, initial_copy
 from .db import SCHEMA, server_version_num, writable
 from .preflight import preflight
 from .keycheck import EXIT_KEY_CORRUPTION, KeyCorruption, check_keys
@@ -192,10 +192,10 @@ def cmd_run(args):
             except KeyCorruption as e:
                 log.error("%s", e)
                 return _park("the copy found two source rows with one primary key")
-            except ExclusionConflict as e:
+            except ConstraintConflict as e:
                 log.error("%s", e)
-                return _park("the copy found source rows that conflict under an exclusion constraint",
-                             "make the target's exclusion constraint match the source's (see above)", 1)
+                return _park("the copy found source rows that conflict under a target constraint other than the key",
+                             "fix the cause named above (collation, constraint or source index)", 1)
             if rc == 2:
                 log.error("copy incomplete; retrying failed tables in 60s")
                 STOP.wait(60)
