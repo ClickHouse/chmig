@@ -213,16 +213,24 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                         conn.execute("ROLLBACK")
 
 
+def _eq_values(t: Table, alias: str) -> sql.Composable:
+    return sql.SQL(" AND ").join(sql.SQL("{a}.{k} = v.{k}::{ty}").format(a=sql.Identifier(alias), k=sql.Identifier(k),
+                                                                       ty=sql.SQL(ty)) for k, ty in t.key)
+
+
 def _check_dedup(src_url: str, dst, c: Chunk, inserted: int) -> None:
     """The dedup insert skips every conflict, on any unique index or exclusion
     constraint. That is right for a row whose value moved while the copy ran:
     the move changed the source row, so its key is in the change queue and
     sync rewrites it. A skipped row whose key is neither on the target nor in
     the queue is lost (another collation on the target, a corrupt source
-    index): fail instead. The queue is read as it is now, on a connection of
-    its own, not in the chunk's snapshot: the value may have moved after that
-    snapshot was taken (the old image then collides with the new one another
-    chunk copied), and that move's queue entry is only visible now."""
+    index): fail instead. The queue and the source rows are read as they are
+    now, on a connection of their own, not in the chunk's snapshot: the value
+    may have moved after that snapshot (its old image then collides with the
+    new one another chunk copied), and that move's queue entry is only visible
+    now. A key whose source row is gone by now is fine too: a sync running
+    alongside may have applied that delete and dequeued it, and the target
+    must not have the row anyway."""
     t = c.table
     if not t.key_cols:
         return
@@ -247,11 +255,11 @@ def _check_dedup(src_url: str, dst, c: Chunk, inserted: int) -> None:
             vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row))
                                       for row in batch)
             lost += queue.execute(sql.SQL(
-                "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
+                "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {qeq}) "
+                "AND EXISTS (SELECT 1 FROM {frm} r WHERE {req})"
             ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
-                     vnames=keys, delta=t.delta_ident,
-                     eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
-                                              for k, ty in t.key))).fetchall()
+                     vnames=keys, delta=t.delta_ident, frm=t.from_clause,
+                     qeq=_eq_values(t, "q"), req=_eq_values(t, "r"))).fetchall()
     if lost:
         # A sync running alongside may have applied (and dequeued) a key since the
         # look at the target above; such a key is on the target now.
