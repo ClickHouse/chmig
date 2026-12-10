@@ -154,12 +154,11 @@ def _phase(args):
         return target.get_state(dst, "phase")
 
 
-def _park(why: str) -> int:
+def _park(why: str, fix: str = "fix the keys on the source (see above)", rc: int = EXIT_KEY_CORRUPTION) -> int:
     """Stop working but keep the process alive: a restart loop would rescan the source every minute."""
-    log.error("%s. The worker is parked and will not retry; fix the keys on the source (see above), "
-              "then restart it.", why)
+    log.error("%s. The worker is parked and will not retry; %s, then restart it.", why, fix)
     STOP.wait()
-    return EXIT_KEY_CORRUPTION
+    return rc
 
 
 def cmd_run(args):
@@ -195,7 +194,8 @@ def cmd_run(args):
                 return _park("the copy found two source rows with one primary key")
             except ExclusionConflict as e:
                 log.error("%s", e)
-                return _park("the copy found source rows that conflict under an exclusion constraint")
+                return _park("the copy found source rows that conflict under an exclusion constraint",
+                             "make the target's exclusion constraint match the source's (see above)", 1)
             if rc == 2:
                 log.error("copy incomplete; retrying failed tables in 60s")
                 STOP.wait(60)
