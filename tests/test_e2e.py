@@ -993,7 +993,7 @@ def test_app_triggers_do_not_fire_twice_on_the_target(dbs):
 
 
 def test_preflight_flags_risky_schema_features(dbs, monkeypatch, caplog):
-    """Colton's checks: many tables, deferrable keys, NOT VALID checks, BEFORE UPDATE triggers,
+    """Pressure-test checks: many tables, deferrable keys, NOT VALID checks, BEFORE UPDATE triggers,
     role settings. CONFIRM items stop setup unless accepted by code."""
     import logging
     from chmig import preflight as pf

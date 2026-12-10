@@ -15,7 +15,7 @@ log = logging.getLogger("chmig")
 
 # Above this many relations (tables plus partitions) a round, verify or cleanup
 # that locks them all in one transaction can exhaust the shared lock table and
-# break the application's own queries (Colton's test V3 broke near 1,000).
+# break the application's own queries (a test with about 1,000 broke them).
 MANY_TABLES = 500
 
 # Settings that change how values print or parse as text.
@@ -151,8 +151,8 @@ def _names(rows, limit: int = 8) -> str:
 
 
 def _schema_checks(src, dst, tables, r: Report) -> None:
-    """Schema features that the trigger-based approach handles badly. From
-    Colton's pressure test of chmig (items 1, 6, 7, 9, 11-14)."""
+    """Schema features that the trigger-based approach handles badly (found in
+    pressure testing; RUNBOOK.md says what to do about each)."""
     oids = [t.oid for t in tables]
     # Every relation in scope: the tables and the partitions under them.
     rels = src.execute("""
