@@ -119,15 +119,21 @@ def schemas_of(tables: list[Table]) -> list[str]:
     return sorted({t.schema for t in tables})
 
 
-def sequences(conn, schemas: list[str]) -> list[tuple[str, str]]:
+def sequences(conn, schemas: list[str] | None = None) -> list[tuple[str, str]]:
+    """Every sequence in the database (or in `schemas`), except extension-owned
+    ones and our own. Not only those owned by or used in the migrated tables:
+    whether an app uses a sequence can't be read reliably from the catalog
+    (nextval() in app code, a default on another table), so sync them all."""
     rows = conn.execute(
         f"""
         SELECT n.nspname, c.relname FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind = 'S' AND n.nspname = ANY(%s) AND n.nspname <> '{SCHEMA}'
+        WHERE c.relkind = 'S' AND (%s::text[] IS NULL OR n.nspname = ANY(%s))
+          AND n.nspname <> '{SCHEMA}' AND n.nspname <> 'information_schema'
+          AND n.nspname NOT LIKE 'pg\\_%%'
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
                           AND d.objid = c.oid AND d.deptype = 'e')
         ORDER BY 1, 2""",
-        (schemas,),
+        (schemas, schemas),
     ).fetchall()
     return [(a, b) for a, b in rows]

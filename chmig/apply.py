@@ -163,7 +163,7 @@ class Applier:
                 cols=qcols(t.cols, "t"), frm=t.from_clause, b=batch, eq=_key_eq(t, "t", "b")),
             self.dst.cursor(), sql.SQL("COPY {} ({}) FROM STDIN").format(t.ident, qcols(t.cols)))
 
-    def round(self, check=None) -> int:
+    def round(self, check=None, all_keys: bool = False) -> int:
         """Apply one round across all tables. Returns keys applied.
 
         Rounds are serialized across processes with a session advisory lock on
@@ -174,19 +174,25 @@ class Applier:
         """
         self.src.execute("SELECT pg_advisory_lock(%s)", (APPLY_LOCK,))
         try:
-            return self._round(check)
+            return self._round(check, all_keys)
         finally:
             try:
                 self.src.execute("SELECT pg_advisory_unlock(%s)", (APPLY_LOCK,))
             except psycopg.Error:
                 pass  # connection gone; the server released the lock with it
 
-    def _round(self, check=None) -> int:
+    def _round(self, check=None, all_keys: bool = False) -> int:
         """check: if given, a callable(src, dst) run after the target commits but
         while the source transaction (its snapshot and locks) is still open.
         Such a round applies every queued key, with no batch limit, and locks
         every table, so the source as of the snapshot and the target right then
         must hold exactly the same rows. This is what exact verify uses.
+
+        all_keys: apply every queued key of the tables that have any, in one
+        round (no per-table batch limit), without the check. A unique or
+        exclusion value that moved between two rows whose changes fell into
+        different batches can't collide then: the round's snapshot is one
+        consistent source state. This is how conflicts are resolved.
         """
         s, d = self.src, self.dst
         self.saturated = False
@@ -242,7 +248,8 @@ class Applier:
                         applied += 1
             for t in self.tables:
                 if t.oid in pending:
-                    applied += self._apply_table_all(t) if check else self._apply_table(t, self.batch)
+                    applied += (self._apply_table_all(t) if check or all_keys
+                                else self._apply_table(t, self.batch))
             d.execute("COMMIT")
             if check:
                 check(s, d)
@@ -257,6 +264,21 @@ class Applier:
         self.applied_total += applied
         return applied
 
+    def round_resolving_conflicts(self) -> int:
+        """round(), but a unique or exclusion conflict is retried once as an
+        all-keys round. Such a conflict means a value moved between two rows
+        whose changes fell into different batches (or rounds); applying every
+        queued key of those tables together lands both. A conflict that
+        survives that is real (for example duplicate keys on the source) and is
+        raised. Used by sync, verify and cutover alike: drain() used to have no
+        conflict handling, so a cross-batch move failed cutover after the freeze."""
+        try:
+            return self.round()
+        except (psycopg.errors.UniqueViolation, psycopg.errors.ExclusionViolation) as e:
+            log.warning("%s while applying (%s); retrying with every queued key in one round",
+                        type(e).__name__, str(e).splitlines()[0])
+        return self.round(all_keys=True)
+
     def drain(self, until_empty: bool = False) -> int:
         """Apply until caught up.
 
@@ -267,7 +289,7 @@ class Applier:
         """
         total, idle = 0, 0
         while True:
-            n = self.round()
+            n = self.round_resolving_conflicts()
             total += n
             if self.blocked:
                 idle = 0  # a blocked round saw nothing: it must not count toward the empty streak
@@ -285,18 +307,8 @@ class Applier:
         backoff = interval
         while not (stop and stop()):
             try:
-                n = self.round()
+                n = self.round_resolving_conflicts()
                 backoff = interval
-                if n and not self.blocked:
-                    self.batch = self.base_batch  # the conflict landed; back to the normal batch
-            except psycopg.errors.UniqueViolation as e:
-                # A unique value moved between rows that landed in different
-                # rounds. It resolves once the other row's change is applied;
-                # widen the batch so both land together.
-                log.warning("unique conflict while applying (%s); retrying with a larger batch",
-                            str(e).splitlines()[0])
-                self.batch *= 2  # until both rows' keys fall in one round; reset once a round lands
-                n = 0
             except psycopg.errors.SerializationFailure:
                 # Another applier consumed the same keys concurrently. Safe to
                 # retry: applying is state-based and idempotent.
@@ -305,7 +317,10 @@ class Applier:
                 log.warning("connection problem (%s); reconnecting in %.0fs", e, backoff)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 60)
-                self._reconnect()
+                try:
+                    self._reconnect()
+                except psycopg.OperationalError as e2:  # still down (a restart or failover): keep backing off
+                    log.warning("reconnect failed (%s)", str(e2).splitlines()[0])
                 continue
             since += n
             if time.time() - last_report >= report_every:

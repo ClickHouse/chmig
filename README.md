@@ -100,12 +100,15 @@ chmig status                # phase, copy progress, queue depth / size
 chmig verify               # any time; exact even while the source takes writes (pauses sync while it hashes)
 
 # Cutover (put the app in maintenance mode first)
-chmig cutover --role <app_role> [--role <other credential> ...] --checksum
-#   REVOKE writes per table -> wait for older transactions -> final drain
-#   -> sync sequences -> verify. Then repoint the app at the target.
+chmig cutover --checksum
+#   REVOKE every write grant on the migrated tables, from every role, group
+#   role and PUBLIC (no role list needed) -> wait for older transactions ->
+#   final drain -> sync every sequence -> verify. Then repoint the app.
+#   If anything fails after the freeze, cutover restores the source's writes
+#   itself before exiting.
 #   --fence read-only instead makes the database read-only for new sessions and
-#   ends the app roles' sessions (needs the database owner). Use it where the
-#   app's write grants come from group roles or PUBLIC, which REVOKE can't reach.
+#   ends the writer roles' sessions. A pooler such as PgBouncer overrides it, so
+#   it does NOT block writes made through one: stop the app's writes first.
 chmig revert                # if needed: restores writes on the source (exact original grants)
 chmig cleanup --target-too  # drop triggers + _chmig from the source, and bookkeeping from target
 ```

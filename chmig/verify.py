@@ -15,7 +15,7 @@ import psycopg
 from psycopg import sql
 
 from .apply import Applier
-from .catalog import Table, schemas_of, sequences
+from .catalog import Table, sequences
 from .db import SCHEMA, qcols
 from .keycheck import NO_INDEX_SCANS
 
@@ -111,7 +111,8 @@ def verify_exact(src_url: str, dst_url: str, tables: list[Table], timeout_s: int
 
 
 def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = False,
-           timeout_s: int = 300, live: bool | None = None, replica_role: bool = True) -> int:
+           timeout_s: int = 300, live: bool | None = None, replica_role: bool = True,
+           schemas: list[str] | None = None) -> int:
     """Returns 0 when everything matches, 1 for warnings only, 2 for mismatches.
 
     live: True = exact verify through the capture queue (see verify_exact);
@@ -178,7 +179,7 @@ def verify(src_url: str, dst_url: str, tables: list[Table], checksum: bool = Fal
                     worst = 2
                     continue
             log.info("OK       %s (%s rows%s)", t.fqn, f"{a:,}", ", checksum ok" if checksum else "")
-        for nsp, name in sequences(src, schemas_of(tables)):
+        for nsp, name in sequences(src, schemas):  # every sequence, as cutover syncs them all
             ident = sql.Identifier(nsp, name)
             sv = src.execute(sql.SQL("SELECT last_value FROM {}").format(ident)).fetchone()[0]
             try:
