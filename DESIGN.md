@@ -145,9 +145,17 @@ which is only right once writes have stopped.
 
 The target matters here: ClickHouse managed Postgres gives the customer a
 **superuser**. So we can set `session_replication_role = replica` while
-applying, which turns off FK checks and target-side triggers. Batches can then
-land in any order without FK errors, and we don't need to drop and re-add
-foreign keys, as a target without superuser would force.
+applying, which turns off FK checks and ordinary target-side triggers. Batches
+can then land in any order without FK errors, and we don't need to drop and
+re-add foreign keys, as a target without superuser would force.
+
+The replica role doesn't stop `ENABLE ALWAYS` or `ENABLE REPLICA` triggers, and
+the rows chmig writes already carry the effect of the source's triggers. So
+`setup` also disables the app's own triggers on the target tables (recording
+each one's mode in `_chmig.disabled_triggers`), cutover re-enables them in
+their original mode, `revert` disables them again because sync resumes, and
+`cleanup --target-too` restores them if the migration is abandoned. A trigger
+that was already disabled stays disabled.
 
 ## Measured trigger overhead (the FDE's concern)
 

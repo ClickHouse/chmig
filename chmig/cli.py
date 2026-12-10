@@ -66,6 +66,8 @@ def cmd_setup(args):
         if not args.no_defer_indexes and not args.skip_schema and not target.get_state(dst, "indexes_deferred"):
             target.defer_indexes(dst, tables)
             target.set_state(dst, "indexes_deferred", True)
+        if phase != "switched":  # after cutover the app's triggers are live on the target; leave them
+            target.disable_triggers(dst, tables)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
     if not started and not args.skip_key_check:
         if check_keys(args.source, tables, use_amcheck=not args.no_amcheck):
@@ -239,18 +241,33 @@ def cmd_cutover(args):
         replica_role = bool(target.get_state(dst, "replica_role", True))
     if args.role:
         log.warning("--role is no longer needed and is ignored: cutover freezes every role that can write")
+    def finish(dst):
+        # Inside the frozen window: if a trigger won't come back, the freeze is
+        # lifted and the ones already enabled are turned off again (sync resumes).
+        try:
+            target.enable_triggers(dst)
+            target.set_state(dst, "phase", "switched")
+        except BaseException:
+            target.disable_triggers(dst, tables)
+            raise
+
     cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
-                schemas=args.schema)
-    with psycopg.connect(args.target, autocommit=True) as dst:
-        target.set_state(dst, "phase", "switched")
+                schemas=args.schema, finish=finish)
     if not args.no_verify:
-        return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role,
-                      schemas=args.schema)
+        # Static: the queue is empty and the source frozen, so comparing the tables
+        # as they are is exact. A live verify would run an apply round, and with the
+        # app's triggers back on, ALWAYS/REPLICA ones (statement triggers too) would fire.
+        # Always hash content (as the exact live verify did): a doubled value keeps the row count.
+        return verify(args.source, args.target, tables, checksum=True, replica_role=replica_role,
+                      schemas=args.schema, live=False)
     return 0
 
 
 def cmd_revert(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        # Before writes come back: sync may still be running, and the first
+        # change it applies must not fire the app's triggers on the target again.
+        target.disable_triggers(dst, _tables(args, src))
         if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0]:
             cut.unfreeze_writes(src)
         cut.unfence_read_only(src)
@@ -282,6 +299,7 @@ def cmd_cleanup(args):
         capture.remove(src)
     if args.target_too:
         with psycopg.connect(args.target, autocommit=True) as dst:
+            target.enable_triggers(dst)  # a migration abandoned before cutover leaves them as they were
             dst.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
             log.info("dropped %s bookkeeping schema from target", SCHEMA)
     return 0
@@ -368,7 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("cutover", help="freeze source writes, final drain, sync sequences, verify")
     c.add_argument("--role", action="append", help=argparse.SUPPRESS)  # ignored: every writer role is frozen
     c.add_argument("--wait-timeout", type=float, default=120)
-    c.add_argument("--checksum", action="store_true")
+    c.add_argument("--checksum", action="store_true", help=argparse.SUPPRESS)  # always on now
     c.add_argument("--no-verify", action="store_true")
     c.add_argument("--fence", choices=["revoke", "read-only"], default="revoke",
                    help="revoke: per-table REVOKE from the app roles, restored exactly by revert (default). "
