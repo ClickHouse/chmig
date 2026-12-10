@@ -857,6 +857,68 @@ def test_cutover_syncs_sequences_no_table_uses(dbs):
         assert d.execute("SELECT last_value FROM counters.ticket_no").fetchone()[0] == 42
 
 
+@pytest.mark.parametrize("copy_mode", [["--chunk-mb", "0.02"], ["--consistent-snapshot"]],
+                         ids=["tiny-chunks", "consistent-snapshot"])
+def test_copy_fails_instead_of_dropping_a_row_a_target_unique_index_rejects(dbs, caplog, copy_mode):
+    """A unique index that rejects a source row on the target only (another
+    collation, a corrupt source index; here an index only the target has) must
+    fail the copy, not let dedup drop the row."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (2001, 1)")  # x = 1 twice: fine on the source
+    assert run(*common, "setup") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("CREATE UNIQUE INDEX scratch_x ON scratch (x)")
+    caplog.clear()
+    assert run(*common, "copy", *copy_mode) != 0
+    assert "not the key" in caplog.text or "would be lost" in caplog.text
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT status FROM _chmig.copy_progress WHERE tbl = 'public.scratch'").fetchone()[0] \
+            != "done"
+
+
+def test_copy_dedup_keeps_going_when_the_skipped_row_is_queued(dbs):
+    """A row skipped on a unique index other than the key is fine when its key
+    is queued (its value moved while the copy ran): sync writes it later."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("CREATE UNIQUE INDEX scratch_x ON scratch (x)")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE scratch SET x = 8 WHERE id IN (7, 8)")  # both queued; x = 8 twice for now
+    assert run(*common, "copy", "--chunk-mb", "0.02") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT count(*) FROM scratch WHERE id IN (7, 8)").fetchone()[0] == 1
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE scratch SET x = 7 WHERE id = 7")  # the value moves back
+    assert run(*common, "sync", "--once") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT id, x FROM scratch WHERE id IN (7, 8) ORDER BY 1").fetchall() == [(7, 7), (8, 8)]
+
+
+def test_check_keys_finds_duplicates_in_other_unique_indexes(dbs):
+    """Without amcheck's checkunique, the heap scan covers every unique index, not only the key."""
+    from psycopg.conninfo import conninfo_to_dict
+    from chmig.catalog import discover
+    from chmig.keycheck import check_keys
+    src, dst, other = dbs
+    with psycopg.connect(src, autocommit=True) as c:
+        tables = [t for t in discover(c, None, None) if t.fqn == "public.customers"]
+    # Corrupt the unique index on email: stop maintaining it, insert a duplicate, turn it back on
+    # (a catalog edit, so as superuser). The index now misses the second row.
+    with psycopg.connect(_with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"]), autocommit=True) as a:
+        ready = "UPDATE pg_index SET indisready = %s WHERE indexrelid = 'customers_email_key'::regclass"
+        a.execute(ready, (False,))
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO customers (email, name) VALUES ('c1@x.io', 'twin')")
+    with psycopg.connect(_with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"]), autocommit=True) as a:
+        a.execute(ready, (True,))
+    problems = check_keys(src, tables, use_amcheck=False)
+    assert any("customers_email_key" in p and "c1@x.io" in p for p in problems), problems
+
+
 def test_schema_scoped_cutover_syncs_sequences_tables_use_in_other_schemas(dbs, caplog):
     """With --schema public, a default that draws from ids.gid still gets its
     sequence synced and verified; verify also tells 1|t from 1|f."""
