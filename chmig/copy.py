@@ -43,6 +43,11 @@ from .catalog import Table
 from .db import SCHEMA, qcols, server_version_num, set_session, stream_copy
 from .keycheck import KeyCorruption
 
+
+class ExclusionConflict(RuntimeError):
+    """Rows of one snapshot conflict under the target's exclusion constraint.
+    Retrying the same snapshot cannot help, so the copy stops instead of looping."""
+
 log = logging.getLogger("chmig")
 
 DEFAULT_CHUNK_MB = 128
@@ -150,9 +155,9 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 if snapshot and isinstance(e, errors.ExclusionViolation):
                     # Not a key problem, so check-keys would not find it: the
                     # source's rows conflict under the target's exclusion constraint.
-                    raise RuntimeError(f"{c.part}: source rows conflict under an exclusion constraint on "
-                                       f"the target ({str(e).splitlines()[0]}); compare the constraint "
-                                       "on both sides") from e
+                    raise ExclusionConflict(f"{c.part}: source rows conflict under an exclusion constraint on "
+                                          f"the target ({str(e).splitlines()[0]}); compare the constraint "
+                                          "on both sides") from e
                 if snapshot:
                     # One snapshot for the whole copy: a row cannot have moved, so
                     # two source rows really share a key. Fail rather than drop one.
@@ -293,7 +298,7 @@ def _copy_pass(src_url, dst_url, tables, workers, replica_role, chunk_mb, snapsh
                              c.index + 1, c.count, f"{rows:,}", moved / 1e6)
                 except Rewritten:
                     rewritten[c.part] = c.table.fqn
-                except KeyCorruption as e:
+                except (KeyCorruption, ExclusionConflict) as e:
                     corrupt = corrupt or e
                     failures.add(c.table.fqn)
                     log.error("copy of %s chunk %d: %s", c.part, c.index, e)
