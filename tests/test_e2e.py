@@ -846,3 +846,45 @@ def test_cutover_syncs_sequences_no_table_uses(dbs):
     assert run(*common, "cutover") in (0, 1)
     with psycopg.connect(dst, autocommit=True) as d:
         assert d.execute("SELECT last_value FROM counters.ticket_no").fetchone()[0] == 42
+
+
+def test_app_triggers_do_not_fire_twice_on_the_target(dbs):
+    """An ALWAYS trigger (fires even under session_replication_role=replica) and an
+    ordinary one: neither may fire on the target during copy or sync, and both come
+    back in their original mode at cutover. One already disabled stays disabled."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("""
+            CREATE TABLE audit (id bigserial PRIMARY KEY, what text);
+            CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN NEW.x := NEW.x + 1000; RETURN NEW; END $$;
+            CREATE FUNCTION log_it() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN INSERT INTO audit(what) VALUES (TG_OP); RETURN NULL; END $$;
+            CREATE TRIGGER scratch_bump BEFORE INSERT OR UPDATE ON scratch FOR EACH ROW EXECUTE FUNCTION bump();
+            ALTER TABLE scratch ENABLE ALWAYS TRIGGER scratch_bump;
+            CREATE TRIGGER scratch_log AFTER INSERT ON scratch FOR EACH ROW EXECUTE FUNCTION log_it();
+            CREATE TRIGGER scratch_off AFTER DELETE ON scratch FOR EACH ROW EXECUTE FUNCTION log_it();
+            ALTER TABLE scratch DISABLE TRIGGER scratch_off;
+        """)
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO scratch VALUES (5000, 1)")  # source trigger makes x = 1001
+        c.execute("UPDATE scratch SET x = 7 WHERE id = 1")  # x = 1007
+    assert run(*common, "sync", "--once") == 0
+    with psycopg.connect(src, autocommit=True) as s, psycopg.connect(dst, autocommit=True) as d:
+        q = "SELECT id, x FROM scratch WHERE id IN (1, 2, 5000) ORDER BY 1"
+        assert d.execute(q).fetchall() == s.execute(q).fetchall() == [(1, 1007), (2, 2), (5000, 1001)]
+        assert d.execute("SELECT count(*) FROM audit").fetchone()[0] == \
+            s.execute("SELECT count(*) FROM audit").fetchone()[0]
+    assert run(*common, "cutover") in (0, 1)
+    modes = "SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'scratch'::regclass AND NOT tgisinternal AND tgname NOT LIKE 'chmig%' ORDER BY 1"
+    with psycopg.connect(src, autocommit=True) as s, psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute(modes).fetchall() == s.execute(modes).fetchall() == \
+            [("scratch_bump", "A"), ("scratch_log", "O"), ("scratch_off", "D")]
+    assert run(*common, "revert") == 0  # sync resumes, so they are off again
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert {r[1] for r in d.execute(modes).fetchall()} == {"D"}
+    assert run(*common, "cleanup", "--target-too") == 0  # abandoned: back as they were
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute(modes).fetchall() == [("scratch_bump", "A"), ("scratch_log", "O"), ("scratch_off", "D")]

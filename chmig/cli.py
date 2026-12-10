@@ -66,6 +66,7 @@ def cmd_setup(args):
         if not args.no_defer_indexes and not args.skip_schema and not target.get_state(dst, "indexes_deferred"):
             target.defer_indexes(dst, tables)
             target.set_state(dst, "indexes_deferred", True)
+        target.disable_triggers(dst, tables)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
     if not started and not args.skip_key_check:
         if check_keys(args.source, tables, use_amcheck=not args.no_amcheck):
@@ -242,6 +243,7 @@ def cmd_cutover(args):
     cut.cutover(args.source, args.target, tables, replica_role, args.wait_timeout, fence=args.fence,
                 schemas=args.schema)
     with psycopg.connect(args.target, autocommit=True) as dst:
+        target.enable_triggers(dst)
         target.set_state(dst, "phase", "switched")
     if not args.no_verify:
         return verify(args.source, args.target, tables, checksum=args.checksum, replica_role=replica_role,
@@ -254,6 +256,7 @@ def cmd_revert(args):
         if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0]:
             cut.unfreeze_writes(src)
         cut.unfence_read_only(src)
+        target.disable_triggers(dst, _tables(args, src))  # sync resumes: the app's triggers must not fire twice
         target.set_state(dst, "phase", "replicating")
     log.info("writes restored on the source. Restart `chmig sync` to keep the target current.")
     return 0
@@ -282,6 +285,7 @@ def cmd_cleanup(args):
         capture.remove(src)
     if args.target_too:
         with psycopg.connect(args.target, autocommit=True) as dst:
+            target.enable_triggers(dst)  # a migration abandoned before cutover leaves them as they were
             dst.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
             log.info("dropped %s bookkeeping schema from target", SCHEMA)
     return 0
