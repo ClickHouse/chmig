@@ -37,7 +37,7 @@ source is what limits sync speed.
 ### Deploy as a Heroku app
 
 ```bash
-git clone https://github.com/ClickHouse/heroku-chpg-migrator && cd heroku-chpg-migrator
+git clone https://github.com/ClickHouse/chmig && cd chmig
 heroku create my-chmig --stack container            # same region as the source database
 heroku config:set -a my-chmig \
   SOURCE_URL="$(heroku config:get DATABASE_URL -a your-app)" \
