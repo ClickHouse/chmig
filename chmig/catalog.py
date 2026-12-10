@@ -104,14 +104,21 @@ class Table:
 def discover(conn, schemas: list[str] | None = None, exclude: list[str] | None = None) -> list[Table]:
     exclude = set(exclude or [])
     out: list[Table] = []
-    for oid, nsp, rel, kind in conn.execute(SCOPE_SQL, {"schemas": schemas}).fetchall():
-        if f"{nsp}.{rel}" in exclude:
-            continue
-        t = Table(oid=oid, schema=nsp, name=rel, kind=kind)
-        t.key = [(a, ty) for a, ty in conn.execute(KEY_SQL, {"oid": oid}).fetchall()]
-        for name, gen in conn.execute(COLS_SQL, {"oid": oid}).fetchall():
-            (t.generated if gen else t.cols).append(name)
-        out.append(t)
+    with conn.transaction():
+        # format_type() leaves a type unqualified when the session's search_path
+        # finds it. On Heroku that path includes heroku_ext, where extension
+        # types (citext, ltree, ...) live, so the key types came out bare and the
+        # target's batch tables then failed with "type ... does not exist".
+        # With only pg_catalog on the path, every other type is schema-qualified.
+        conn.execute("SET LOCAL search_path = pg_catalog")
+        for oid, nsp, rel, kind in conn.execute(SCOPE_SQL, {"schemas": schemas}).fetchall():
+            if f"{nsp}.{rel}" in exclude:
+                continue
+            t = Table(oid=oid, schema=nsp, name=rel, kind=kind)
+            t.key = [(a, ty) for a, ty in conn.execute(KEY_SQL, {"oid": oid}).fetchall()]
+            for name, gen in conn.execute(COLS_SQL, {"oid": oid}).fetchall():
+                (t.generated if gen else t.cols).append(name)
+            out.append(t)
     return out
 
 

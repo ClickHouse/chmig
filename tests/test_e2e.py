@@ -888,3 +888,101 @@ def test_app_triggers_do_not_fire_twice_on_the_target(dbs):
     assert run(*common, "cleanup", "--target-too") == 0  # abandoned: back as they were
     with psycopg.connect(dst, autocommit=True) as d:
         assert d.execute(modes).fetchall() == [("scratch_bump", "A"), ("scratch_log", "O"), ("scratch_off", "D")]
+
+
+def test_preflight_flags_risky_schema_features(dbs, monkeypatch, caplog):
+    """Colton's checks: many tables, deferrable keys, NOT VALID checks, BEFORE UPDATE triggers,
+    role settings. CONFIRM items stop setup unless accepted by code."""
+    import logging
+    from chmig import preflight as pf
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("""
+            CREATE TABLE seats (id int PRIMARY KEY, code text UNIQUE DEFERRABLE INITIALLY DEFERRED);
+            ALTER TABLE scratch ADD CONSTRAINT x_small CHECK (x < 10) NOT VALID;
+            CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+            CREATE TRIGGER kv_touch BEFORE UPDATE ON kv FOR EACH ROW EXECUTE FUNCTION touch();
+        """)
+    with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+        a.execute("ALTER ROLE heroku_other SET DateStyle = 'SQL, DMY'")
+    try:
+        caplog.set_level(logging.INFO, logger="chmig")
+        assert run(*common, "preflight") == 2
+        log_text = caplog.text
+        assert "--accept deferrable-constraints" in log_text and "seats" in log_text
+        assert "NOT VALID" in log_text and "x_small" in log_text
+        assert "kv_touch" in log_text
+        assert "heroku_other: DateStyle=SQL, DMY" in log_text
+        assert run(*common, "--accept", "deferrable-constraints", "preflight") == 0
+        monkeypatch.setattr(pf, "MANY_TABLES", 5)
+        caplog.clear()
+        assert run(*common, "--accept", "deferrable-constraints", "preflight") == 2
+        assert "--accept many-tables" in caplog.text
+        assert run(*common, "--accept", "deferrable-constraints,many-tables", "preflight") == 0
+    finally:
+        with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+            a.execute("ALTER ROLE heroku_other RESET DateStyle")
+
+
+def test_per_database_text_settings_do_not_change_data_in_transit(dbs):
+    """A DMY DateStyle and a short extra_float_digits on the source database, and
+    another DateStyle on the target, must not change dates or floats on the way."""
+    from psycopg.conninfo import conninfo_to_dict
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    name = conninfo_to_dict(src)["dbname"]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE readings (id int PRIMARY KEY, day date, v float8)")
+        c.execute("INSERT INTO readings SELECT g, DATE '2026-01-13' + g, 1.0 / (g + 3) FROM generate_series(1, 200) g")
+    with psycopg.connect(SRC_ADMIN, autocommit=True) as a:
+        a.execute(f"ALTER DATABASE {name} SET DateStyle = 'SQL, DMY'")
+        a.execute(f"ALTER DATABASE {name} SET extra_float_digits = -3")
+    with psycopg.connect(DST_ADMIN, autocommit=True) as a:
+        a.execute(f"ALTER DATABASE {name} SET DateStyle = 'SQL, MDY'")
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE readings SET day = DATE '2026-03-04', v = 2.0 / 3 WHERE id = 1")
+    assert run(*common, "sync", "--once") == 0
+    q = "SELECT id, day, v FROM readings ORDER BY 1"
+    with psycopg.connect(src, autocommit=True) as s, psycopg.connect(dst, autocommit=True) as d:
+        s.execute("SET extra_float_digits = 3")  # this test session reads exact values too
+        assert d.execute(q).fetchall() == s.execute(q).fetchall()
+    assert run(*common, "verify", "--checksum") in (0, 1)  # 1: sequences not synced before cutover
+
+
+def test_cutover_refuses_while_a_deferred_index_is_missing(dbs):
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        d.execute("DROP INDEX orders_customer_idx")
+        d.execute("UPDATE _chmig.deferred_indexes SET status = 'failed', error = 'boom' "
+                  "WHERE name = 'orders_customer_idx'")
+    assert run(*common, "cutover") == 2
+    with psycopg.connect(other, autocommit=True) as c:
+        c.execute("UPDATE kv SET v = NULL WHERE k = 'k1'")  # never frozen
+    assert run(*common, "rebuild-indexes") == 0
+    assert run(*common, "cutover") in (0, 1)
+
+
+def test_extension_key_types_are_schema_qualified(dbs):
+    """Heroku puts extensions in heroku_ext and puts that schema on the search_path. A key of an
+    extension type must still resolve on the target's batch tables."""
+    from psycopg.conninfo import conninfo_to_dict
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst]
+    name = conninfo_to_dict(src)["dbname"]
+    with psycopg.connect(_with_db(SRC_ADMIN, name), autocommit=True) as a:
+        a.execute("CREATE SCHEMA heroku_ext; CREATE EXTENSION citext SCHEMA heroku_ext; "
+                  "GRANT USAGE ON SCHEMA heroku_ext TO PUBLIC")
+        a.execute(f"ALTER DATABASE {name} SET search_path = '$user', public, heroku_ext")
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE TABLE handles (h citext PRIMARY KEY, n int)")
+        c.execute("INSERT INTO handles SELECT 'User' || g, g FROM generate_series(1, 50) g")
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("UPDATE handles SET n = -1 WHERE h = 'user7'")
+    assert run(*common, "sync", "--once") == 0
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT n FROM handles WHERE h::text = 'User7'").fetchone()[0] == -1

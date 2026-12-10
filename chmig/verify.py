@@ -16,12 +16,11 @@ from psycopg import sql
 
 from .apply import Applier
 from .catalog import Table, sequences
-from .db import SCHEMA, qcols
+from .db import SCHEMA, SESSION, qcols
 from .keycheck import NO_INDEX_SCANS
 
 # Same text form for every value on both sides, whatever each server's defaults.
-_SESSION = ("SET TimeZone = 'UTC'", "SET DateStyle = 'ISO, YMD'", "SET IntervalStyle = 'postgres'",
-            "SET extra_float_digits = 3", "SET bytea_output = 'hex'")
+_SESSION = SESSION
 
 log = logging.getLogger("chmig")
 

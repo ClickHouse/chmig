@@ -40,7 +40,7 @@ import psycopg
 from psycopg import errors, sql
 
 from .catalog import Table
-from .db import SCHEMA, qcols, server_version_num, stream_copy
+from .db import SCHEMA, qcols, server_version_num, set_session, stream_copy
 from .keycheck import KeyCorruption
 
 log = logging.getLogger("chmig")
@@ -135,12 +135,16 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
     read = sql.SQL("COPY (SELECT {} FROM ONLY {}{}) TO STDOUT").format(cols, c.part_ident, c.where())
     with psycopg.connect(src_url, autocommit=True, application_name="chmig-copy") as src, \
          psycopg.connect(dst_url, autocommit=True, application_name="chmig-copy") as dst:
+        for conn in (src, dst):
+            set_session(conn)  # rows travel as text: see db.SESSION
         dedup = c.table.fqn in _DEDUP_TABLES and not snapshot  # one snapshot: rows cannot move
         attempt = 0
         while True:
             try:
                 return _copy_once(src, dst, c, cols, read, snapshot, replica_role, dedup)
-            except errors.UniqueViolation as e:
+            except (errors.UniqueViolation, errors.ExclusionViolation) as e:
+                # An exclusion constraint (a booking range, say) collides the
+                # same way when its value moves between rows mid-copy.
                 if dedup:
                     raise
                 if snapshot:
