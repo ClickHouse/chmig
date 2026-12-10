@@ -348,16 +348,22 @@ def test_freeze_covers_group_roles_and_public_and_revert_restores_them(dbs):
     from psycopg.conninfo import conninfo_to_dict
     third = _with_db(src, conninfo_to_dict(src)["dbname"], "heroku_third", "third")
     assert run(*common, "setup") == 0 and run(*common, "copy") == 0
-    acl = "SELECT relname, relacl::text FROM pg_class WHERE relname IN ('kv', 'scratch') ORDER BY 1"
+    # Same entries in any order (a re-GRANT appends at the end of the ACL).
+    acl = ("SELECT relname, (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(relacl) a), "
+           "(SELECT attacl::text FROM pg_attribute WHERE attrelid = c.oid AND attname = 'x') "
+           "FROM pg_class c WHERE relname IN ('kv', 'scratch') ORDER BY 1")
     with psycopg.connect(src, autocommit=True) as c:
         c.execute("GRANT USAGE ON SCHEMA public TO app_writers")
         c.execute("GRANT INSERT ON kv TO app_writers")
         c.execute("GRANT UPDATE ON scratch TO PUBLIC")
+        c.execute("GRANT SELECT, UPDATE (x) ON scratch TO heroku_third")  # a column-level grant only
         before = c.execute(acl).fetchall()
     assert run(*common, "cutover") in (0, 1)
     with psycopg.connect(third, autocommit=True) as c:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             c.execute("INSERT INTO kv VALUES ('third', NULL)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute("UPDATE scratch SET x = 0 WHERE id = 1")
     with psycopg.connect(other, autocommit=True) as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
         c.execute("UPDATE scratch SET x = x WHERE id = 1")
     assert run(*common, "revert") == 0
@@ -840,6 +846,9 @@ def test_cutover_syncs_sequences_no_table_uses(dbs):
     common = ["--source", src, "--target", dst]
     with psycopg.connect(src, autocommit=True) as c:
         c.execute("CREATE SCHEMA counters; CREATE SEQUENCE counters.ticket_no")
+    from psycopg.conninfo import conninfo_to_dict
+    with psycopg.connect(_with_db(SRC_ADMIN, conninfo_to_dict(src)["dbname"]), autocommit=True) as a:
+        a.execute("CREATE SCHEMA ops; CREATE SEQUENCE ops.hidden_no")  # this role can't read it: skipped
     assert run(*common, "setup") == 0 and run(*common, "copy") == 0
     with psycopg.connect(src, autocommit=True) as c:
         c.execute("SELECT nextval('counters.ticket_no') FROM generate_series(1, 42)")
