@@ -51,8 +51,8 @@ def _unbuilt_indexes(dst) -> list[tuple[str, str, str | None]]:
     try:
         return dst.execute(f"SELECT nsp || '.' || name, status, error FROM {SCHEMA}.deferred_indexes "
                            "WHERE status <> 'built' ORDER BY 1").fetchall()
-    except psycopg.errors.UndefinedTable:
-        return []
+    except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
+        return []  # setup never ran here, or cleanup already dropped the schema
 
 
 def cmd_setup(args):

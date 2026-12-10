@@ -147,6 +147,12 @@ def copy_chunk(src_url: str, dst_url: str, c: Chunk, snapshot: str | None, repli
                 # same way when its value moves between rows mid-copy.
                 if dedup:
                     raise
+                if snapshot and isinstance(e, errors.ExclusionViolation):
+                    # Not a key problem, so check-keys would not find it: the
+                    # source's rows conflict under the target's exclusion constraint.
+                    raise RuntimeError(f"{c.part}: source rows conflict under an exclusion constraint on "
+                                       f"the target ({str(e).splitlines()[0]}); compare the constraint "
+                                       "on both sides") from e
                 if snapshot:
                     # One snapshot for the whole copy: a row cannot have moved, so
                     # two source rows really share a key. Fail rather than drop one.
