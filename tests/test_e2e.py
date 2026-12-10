@@ -882,6 +882,9 @@ def test_app_triggers_do_not_fire_twice_on_the_target(dbs):
     with psycopg.connect(src, autocommit=True) as s, psycopg.connect(dst, autocommit=True) as d:
         assert d.execute(modes).fetchall() == s.execute(modes).fetchall() == \
             [("scratch_bump", "A"), ("scratch_log", "O"), ("scratch_off", "D")]
+    assert run(*common, "setup") == 0  # a re-run after cutover leaves the live triggers alone
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert {r[1] for r in d.execute(modes).fetchall()} == {"A", "O", "D"}
     assert run(*common, "revert") == 0  # sync resumes, so they are off again
     with psycopg.connect(dst, autocommit=True) as d:
         assert {r[1] for r in d.execute(modes).fetchall()} == {"D"}

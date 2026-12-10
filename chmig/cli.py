@@ -66,7 +66,8 @@ def cmd_setup(args):
         if not args.no_defer_indexes and not args.skip_schema and not target.get_state(dst, "indexes_deferred"):
             target.defer_indexes(dst, tables)
             target.set_state(dst, "indexes_deferred", True)
-        target.disable_triggers(dst, tables)
+        if phase != "switched":  # after cutover the app's triggers are live on the target; leave them
+            target.disable_triggers(dst, tables)
         target.set_state(dst, "replica_role", target.can_disable_fk_triggers(dst))
     if not started and not args.skip_key_check:
         if check_keys(args.source, tables, use_amcheck=not args.no_amcheck):
@@ -253,10 +254,12 @@ def cmd_cutover(args):
 
 def cmd_revert(args):
     with psycopg.connect(args.source, autocommit=True) as src, psycopg.connect(args.target, autocommit=True) as dst:
+        # Before writes come back: sync may still be running, and the first
+        # change it applies must not fire the app's triggers on the target again.
+        target.disable_triggers(dst, _tables(args, src))
         if src.execute("SELECT to_regclass(%s)", (f"{SCHEMA}.revoked",)).fetchone()[0]:
             cut.unfreeze_writes(src)
         cut.unfence_read_only(src)
-        target.disable_triggers(dst, _tables(args, src))  # sync resumes: the app's triggers must not fire twice
         target.set_state(dst, "phase", "replicating")
     log.info("writes restored on the source. Restart `chmig sync` to keep the target current.")
     return 0
