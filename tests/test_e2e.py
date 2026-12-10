@@ -857,6 +857,34 @@ def test_cutover_syncs_sequences_no_table_uses(dbs):
         assert d.execute("SELECT last_value FROM counters.ticket_no").fetchone()[0] == 42
 
 
+def test_schema_scoped_cutover_syncs_sequences_tables_use_in_other_schemas(dbs, caplog):
+    """With --schema public, a default that draws from ids.gid still gets its
+    sequence synced and verified; verify also tells 1|t from 1|f."""
+    src, dst, other = dbs
+    common = ["--source", src, "--target", dst, "--schema", "public"]
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("CREATE SCHEMA ids; CREATE SEQUENCE ids.gid START 5000;"
+                  "CREATE TABLE t2 (id bigint PRIMARY KEY DEFAULT nextval('ids.gid'), v int)")
+    with psycopg.connect(dst, autocommit=True) as d:  # the dump of public needs it there
+        d.execute("CREATE SCHEMA ids; CREATE SEQUENCE ids.gid START 5000")
+    assert run(*common, "setup") == 0 and run(*common, "copy") == 0
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO t2 (v) VALUES (1)")  # ids.gid: 5000|t, target still 5000|f
+    assert run(*common, "sync", "--once") == 0
+    caplog.clear()
+    assert run(*common, "verify", "--static") == 1
+    assert "SEQUENCE ids.gid target=5000 (not called) behind source=5000" in caplog.text
+    with psycopg.connect(src, autocommit=True) as c:
+        c.execute("INSERT INTO t2 (v) SELECT g FROM generate_series(1, 99) g")
+    assert run(*common, "cutover") in (0, 1)
+    with psycopg.connect(dst, autocommit=True) as d:
+        assert d.execute("SELECT last_value, is_called FROM ids.gid").fetchone() == (5099, True)
+        d.execute("INSERT INTO t2 (v) VALUES (0)")  # no duplicate key on the target's first insert
+    caplog.clear()
+    run(*common, "verify", "--static")
+    assert "SEQUENCE ids.gid" not in caplog.text
+
+
 def test_app_triggers_do_not_fire_twice_on_the_target(dbs):
     """An ALWAYS trigger (fires even under session_replication_role=replica) and an
     ordinary one: neither may fire on the target during copy or sync, and both come
