@@ -144,7 +144,8 @@ chmig status                 # queue depth, queue_size_mb, copy and index status
    ```
    It revokes every write grant on the migrated tables from every role (all credentials, group
    roles and PUBLIC), waits for older transactions, drains the queue, syncs every sequence
-   (including ones no table owns), turns the app's target triggers back on and verifies. It warns
+   (including ones no table owns; with `--schema`, the ones in scope plus any sequence a migrated
+   table's default draws from in another schema), turns the app's target triggers back on and verifies. It warns
    about superuser roles, which a REVOKE can't stop. Make sure the app doesn't use one.
 4. Check the output. You want `queue empty`, `synced N sequences` and `ALL CHECKS PASSED` (or
    `VERIFIED WITH WARNINGS` with warnings you understand). Write down the "write freeze + drain

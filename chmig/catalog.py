@@ -126,18 +126,47 @@ def schemas_of(tables: list[Table]) -> list[str]:
     return sorted({t.schema for t in tables})
 
 
-def sequences(conn, schemas: list[str] | None = None, readable: bool = True) -> list[tuple[str, str]]:
+# Sequences the given tables (and their partitions) draw from: a column
+# default that calls nextval() (serial, or a sequence in any schema), and
+# identity or serial sequences owned by a column.
+TABLE_SEQUENCES = """
+WITH t AS (SELECT r::regclass AS oid FROM unnest(%(t)s::text[]) r
+           UNION SELECT relid FROM unnest(%(t)s::text[]) r, pg_partition_tree(r::regclass))
+SELECT d.refobjid FROM pg_attrdef ad JOIN t ON ad.adrelid = t.oid
+JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+                AND d.refclassid = 'pg_class'::regclass
+UNION
+SELECT d.objid FROM pg_depend d JOIN t ON d.refobjid = t.oid
+WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+"""
+
+
+def table_sequences(conn, tables: list[Table]) -> list[int]:
+    """OIDs of the relations the tables' defaults and identity columns depend on
+    (sequences() keeps only the sequences among them)."""
+    if not tables:
+        return []
+    names = [t.ident.as_string(conn) for t in tables]
+    return [oid for (oid,) in conn.execute(TABLE_SEQUENCES, {"t": names}).fetchall()]
+
+
+def sequences(conn, schemas: list[str] | None = None, readable: bool = True,
+              tables: list[Table] | None = None) -> list[tuple[str, str]]:
     """Every sequence in the database (or in `schemas`), except extension-owned
     ones and our own. Not only those owned by or used in the migrated tables:
     whether an app uses a sequence can't be read reliably from the catalog
     (nextval() in app code, a default on another table), so sync them all.
+    With `schemas`, the sequences that `tables` draw from are included too,
+    wherever they live: a default can call nextval() on a sequence in a schema
+    with no migrated table, and the target's first insert would then collide.
     readable=False lists the ones this role can't read instead (no USAGE on
     the schema or no SELECT on the sequence), which can't be synced."""
+    used = table_sequences(conn, tables) if schemas is not None and tables else []
     rows = conn.execute(
         f"""
         SELECT n.nspname, c.relname FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind = 'S' AND (%s::text[] IS NULL OR n.nspname = ANY(%s))
+        WHERE c.relkind = 'S' AND (%s::text[] IS NULL OR n.nspname = ANY(%s) OR c.oid = ANY(%s::oid[]))
           AND n.nspname <> '{SCHEMA}' AND n.nspname <> 'information_schema'
           AND n.nspname NOT LIKE 'pg\\_%%'
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
@@ -146,6 +175,6 @@ def sequences(conn, schemas: list[str] | None = None, readable: bool = True) -> 
           AND (CASE WHEN c.relkind = 'S' THEN has_schema_privilege(n.oid, 'USAGE')
                     AND has_sequence_privilege(c.oid, 'SELECT') END) = %s
         ORDER BY 1, 2""",
-        (schemas, schemas, readable),
+        (schemas, schemas, used, readable),
     ).fetchall()
     return [(a, b) for a, b in rows]

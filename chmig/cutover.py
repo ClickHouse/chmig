@@ -245,12 +245,13 @@ def wait_for_writers(src, tables: list[Table], timeout: float) -> None:
         log.info("waited %.1fs for transactions that wrote before the freeze", time.time() - t0)
 
 
-def sync_sequences(src, dst, schemas: list[str] | None = None) -> int:
+def sync_sequences(src, dst, schemas: list[str] | None = None, tables: list[Table] | None = None) -> int:
     """Copy every sequence's position (see catalog.sequences: all of them, not
-    only those the migrated tables use). A sequence missing on the target is
+    only those the migrated tables use, plus, with --schema, the ones those
+    tables use in other schemas). A sequence missing on the target is
     reported, not fatal: it was left out of the schema copy on purpose."""
-    seqs, missing = sequences(src, schemas), []
-    hidden = sequences(src, schemas, readable=False)
+    seqs, missing = sequences(src, schemas, tables=tables), []
+    hidden = sequences(src, schemas, readable=False, tables=tables)
     if hidden:
         log.warning("%d sequence(s) can't be read by this role and were not synced: %s", len(hidden),
                     ", ".join(f"{a}.{b}" for a, b in hidden[:20]))
@@ -315,7 +316,7 @@ def cutover(src_url: str, dst_url: str, tables: list[Table], replica_role: bool,
             if left:
                 raise RuntimeError(f"queue not empty after final drain: {left}")
             log.info("final drain applied %s keys; queue empty", f"{n:,}")
-            sync_sequences(src, dst, schemas)
+            sync_sequences(src, dst, schemas, tables)
             if finish:
                 finish(dst)
         except BaseException as e:
