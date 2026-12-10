@@ -72,7 +72,7 @@ def _is_key_conflict(dst, t: Table, e: Exception) -> bool:
     return name in names
 
 
-LOST_SAMPLE = 1000
+QUEUE_BATCH = 1000  # keys per lookup in the change queue
 
 log = logging.getLogger("chmig")
 
@@ -228,29 +228,33 @@ def _check_dedup(src, dst, c: Chunk, inserted: int) -> None:
     if inserted >= staged:
         return
     keys = qcols(t.key_cols)
+    # Every skipped key (a chunk is bounded, so this is too), checked against
+    # the queue in batches: a sample would let one unqueued row slip through.
     absent = dst.execute(sql.SQL(
-        "SELECT DISTINCT {ktext} FROM chmig_chunk s WHERE NOT EXISTS (SELECT 1 FROM {tbl} d WHERE {eq}) LIMIT {n}"
+        "SELECT DISTINCT {ktext} FROM chmig_chunk s WHERE NOT EXISTS (SELECT 1 FROM {tbl} d WHERE {eq})"
     ).format(ktext=sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier("s", k)) for k in t.key_cols),
-             tbl=t.ident, n=sql.Literal(LOST_SAMPLE),
+             tbl=t.ident,
              eq=sql.SQL(" AND ").join(sql.SQL("d.{k} = s.{k}").format(k=sql.Identifier(k)) for k in t.key_cols)
              )).fetchall()
-    if not absent:
-        return  # every skipped row's key is on the target: rows already copied by an earlier chunk
-    vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row)) for row in absent)
-    lost = src.execute(sql.SQL(
-        "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
-    ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
-             vnames=keys, delta=t.delta_ident,
-             eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
-                                      for k, ty in t.key))).fetchall()
+    lost: list[tuple] = []
+    for i in range(0, len(absent), QUEUE_BATCH):
+        batch = absent[i:i + QUEUE_BATCH]
+        vals = sql.SQL(", ").join(sql.SQL("({})").format(sql.SQL(", ").join(sql.Literal(v) for v in row))
+                                  for row in batch)
+        lost += src.execute(sql.SQL(
+            "SELECT {vcols} FROM (VALUES {vals}) v({vnames}) WHERE NOT EXISTS (SELECT 1 FROM {delta} q WHERE {eq})"
+        ).format(vcols=sql.SQL(", ").join(sql.Identifier("v", k) for k in t.key_cols), vals=vals,
+                 vnames=keys, delta=t.delta_ident,
+                 eq=sql.SQL(" AND ").join(sql.SQL("q.{k} = v.{k}::{ty}").format(k=sql.Identifier(k), ty=sql.SQL(ty))
+                                          for k, ty in t.key))).fetchall()
     if lost:
         shown = ", ".join(str(r if len(r) > 1 else r[0]) for r in lost[:5])
         raise ConstraintConflict(
-            f"{c.part} chunk {c.index + 1}/{c.count}: {len(lost)}{'+' if len(absent) == LOST_SAMPLE else ''} source "
-            f"row(s) conflict with other rows on a unique index or exclusion constraint of the target that is not "
-            f"the key, and no change of theirs is queued, so they would be lost (key {shown}). Usual causes: the "
-            "databases use different collations (see preflight 'collation') or a unique index on the source is "
-            "corrupt (run `chmig check-keys`)")
+            f"{c.part} chunk {c.index + 1}/{c.count}: {len(lost)} source row(s) conflict with other rows on a "
+            f"unique index or exclusion constraint of the target that is not the key, and no change of theirs "
+            f"is queued, so they would be lost (key {shown}). Usual causes: the databases use different "
+            "collations (see preflight 'collation') or a unique index on the source is corrupt (run "
+            "`chmig check-keys`)")
 
 
 def _copy_once(src, dst, c: Chunk, cols, read, snapshot, replica_role, dedup) -> tuple[int, int, bool]:
